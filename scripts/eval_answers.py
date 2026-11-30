@@ -8,6 +8,7 @@ Answer eval: does the pipeline give the RIGHT detail, and if not, WHERE did it b
     python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate     # Phase 3 Step 2
     python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate --rewrite   # Step 3
     python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate --retry     # Step 4
+    python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate --per-paper # Step 4b
 
 Each question asks for a specific detail and lists strings a correct answer must ALL contain
 (an item can be a list of alternatives, any one of which counts).
@@ -41,6 +42,7 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import arxiv_rag.evidence as evidence
 import arxiv_rag.graph as graph
 from arxiv_rag.config import (CHUNKS_PER_SOURCE, LLM_MODEL_ID, MAX_SOURCES, MIN_RELEVANCE,
                               NOMINATION_CHUNKS, REWRITE_K, REWRITE_N)
@@ -122,6 +124,8 @@ parser.add_argument("--rewrite", action="store_true",
                     help="turn on query rewriting (USE_REWRITE) for this run")
 parser.add_argument("--retry", action="store_true",
                     help="turn on the evidence retry loop (USE_RETRY) for this run")
+parser.add_argument("--per-paper", action="store_true",
+                    help="search each source paper's chunks separately (USE_PER_PAPER_CHUNKS)")
 args = parser.parse_args()
 
 path = Path(args.evalset)
@@ -147,13 +151,16 @@ if args.rewrite:
     graph.USE_REWRITE = True
 if args.retry:
     graph.USE_RETRY = True
+if args.per_paper:
+    evidence.USE_PER_PAPER_CHUNKS = True
 modes = args.modes.split(",")
 n_calls = len(rows) * len(modes) * args.repeat
 print(f"{len(rows)} questions x {len(modes)} mode(s) x {args.repeat} repeat(s) = {n_calls} queries "
       f"(~{n_calls * 4 // 60 + 1} min). snapshot={'on' if graph.ALLOWED_IDS else 'off'}  "
       f"nomination={'on' if graph.USE_NOMINATION else 'off'}  "
       f"rewrite={'on' if graph.USE_REWRITE else 'off'}  "
-      f"retry={'on' if graph.USE_RETRY else 'off'}")
+      f"retry={'on' if graph.USE_RETRY else 'off'}  "
+      f"per-paper={'on' if evidence.USE_PER_PAPER_CHUNKS else 'off'}")
 
 # runs[mode][repeat] = [diagnosis per row]
 runs = {m: [] for m in modes}
@@ -252,7 +259,8 @@ out_dir = Path("evals/results")
 out_dir.mkdir(parents=True, exist_ok=True)
 tag = "+".join(modes) + ("_nominate" if graph.USE_NOMINATION else "") + \
     ("_rewrite" if graph.USE_REWRITE else "") + \
-    ("_retry" if graph.USE_RETRY else "")
+    ("_retry" if graph.USE_RETRY else "") + \
+    ("_perpaper" if evidence.USE_PER_PAPER_CHUNKS else "")
 out_file = out_dir / f"answers_{tag}_{time.strftime('%Y%m%d_%H%M%S')}.json"
 out_file.write_text(json.dumps({
     "evalset": str(path), "commit": git_commit(), "model": LLM_MODEL_ID,
@@ -262,7 +270,8 @@ out_file.write_text(json.dumps({
               "MIN_NOMINATION": graph.MIN_NOMINATION,
               "NOMINATION_CHUNKS": NOMINATION_CHUNKS, "CHUNKS_PER_SOURCE": CHUNKS_PER_SOURCE,
               "USE_REWRITE": graph.USE_REWRITE, "REWRITE_N": REWRITE_N, "REWRITE_K": REWRITE_K,
-              "USE_RETRY": graph.USE_RETRY, "RETRY_PASSAGES": graph.RETRY_PASSAGES},
+              "USE_RETRY": graph.USE_RETRY, "RETRY_PASSAGES": graph.RETRY_PASSAGES,
+              "USE_PER_PAPER_CHUNKS": evidence.USE_PER_PAPER_CHUNKS},
     "repeat": args.repeat, "summary": summary,
     "runs": {m: [[{k: v for k, v in d.items()} for d in run] for run in runs[m]] for m in modes},
 }, indent=2), encoding="utf-8")

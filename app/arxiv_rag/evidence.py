@@ -14,11 +14,22 @@ Why two levels instead of searching all ~170k chunks directly?
     specifics: numbers from result tables, method details, limitations.
 
 Papers without full text (no HTML, or not processed yet) simply keep abstract-only evidence.
+
+Phase 3, Step 4b (USE_PER_PAPER_CHUNKS): one vector search per source paper instead of one
+shared search. With a shared search, the top-k slots go to whichever chunks are most similar
+to the question across ALL sources, so when two sources cover the same topic, one can take
+nearly every slot and the other's answer chunk never reaches the reranker. Per-paper searches
+give every source the same number of candidates; they run in parallel, so the wait is about
+one search. The total budget is the SAME as the shared pool (pool_size), split evenly: 2 papers
+get 20 each (not 16: a flat 16 shrank the most common 2-source case from 40 to 32 and lost
+b08's answer chunk), 5 papers get 16 each.
 """
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from .config import (CHUNK_CANDIDATES, CHUNK_INDEX_NAME, CHUNKS_PER_SOURCE, MAX_PASSAGES,
-                     MAX_PASSAGES_PER_PAPER, MIN_PASSAGE_RELEVANCE, VECTOR_BUCKET, log, s3vectors)
+                     MAX_PASSAGES_PER_PAPER, MIN_PASSAGE_RELEVANCE, USE_PER_PAPER_CHUNKS,
+                     VECTOR_BUCKET, log, s3vectors)
 from .embeddings import embed_query
 from .rerank import rerank
 
@@ -34,9 +45,41 @@ def pool_size(n_sources: int) -> int:
     return min(100, max(CHUNK_CANDIDATES, CHUNKS_PER_SOURCE * n_sources))
 
 
+def _query_chunks(vector: list[float], flt: dict, k: int) -> list[dict]:
+    return s3vectors.query_vectors(
+        vectorBucketName=VECTOR_BUCKET, indexName=CHUNK_INDEX_NAME,
+        queryVector={"float32": vector}, topK=k, filter=flt,
+        returnDistance=True, returnMetadata=True,
+    )["vectors"]
+
+
+def per_paper_k(n_sources: int) -> int:
+    """The shared pool's budget split evenly, rounded up: 2 -> 20, 3 -> 16, 5 -> 16."""
+    return -(-pool_size(n_sources) // n_sources)
+
+
+def per_paper_search(question: str, paper_ids: list[str], k: int | None = None) -> list[dict]:
+    """Step 4b: top k chunks of EACH paper, all searches in parallel, one embedding.
+    A paper whose search fails just contributes nothing (logged), the others still count."""
+    vector = list(embed_query(question))
+    k = k or per_paper_k(len(paper_ids))
+
+    def one(pid: str) -> list[dict]:
+        try:
+            return _query_chunks(vector, {"arxiv_id": {"$eq": pid}}, k)
+        except Exception as e:
+            log("paper_chunk_search_failed", paper=pid, error=repr(e))
+            return []
+
+    with ThreadPoolExecutor(max_workers=len(paper_ids)) as pool:
+        return [h for hits in pool.map(one, paper_ids) for h in hits]
+
+
 def chunk_search(question: str, paper_ids: list[str], k: int | None = None) -> list[dict]:
     if not paper_ids:
         return []
+    if USE_PER_PAPER_CHUNKS and len(paper_ids) > 1:
+        return per_paper_search(question, paper_ids)
     k = k or pool_size(len(paper_ids))
     return s3vectors.query_vectors(
         vectorBucketName=VECTOR_BUCKET, indexName=CHUNK_INDEX_NAME,

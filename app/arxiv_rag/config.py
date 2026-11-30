@@ -40,6 +40,12 @@ USE_FULLTEXT = os.getenv("USE_FULLTEXT", "true").lower() == "true"
 # shared by 5 sources left too few per paper (a08, b08 lost their answer chunk).
 CHUNK_CANDIDATES = int(os.getenv("CHUNK_CANDIDATES", "40"))
 CHUNKS_PER_SOURCE = int(os.getenv("CHUNKS_PER_SOURCE", "16"))
+# Phase 3, Step 4b: search each source paper's chunks SEPARATELY (CHUNKS_PER_SOURCE each, in
+# parallel) instead of one search shared by all of them. Same total candidates, but similar
+# papers can no longer crowd one another out (b02: the answer chunk ranked #1 for its paper
+# under the reranker, yet never reached it). Off until the evals say so.
+USE_PER_PAPER_CHUNKS = os.getenv(
+    "USE_PER_PAPER_CHUNKS", "false").lower() == "true"
 # passages handed to the LLM in total
 MAX_PASSAGES = int(os.getenv("MAX_PASSAGES", "8"))
 # so one long paper can't take every slot

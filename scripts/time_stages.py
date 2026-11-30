@@ -7,6 +7,8 @@ Where does the time go? Per-stage latency with passage nomination off vs on.
         # Step 3: rewriting off vs on, with nomination on in both (the production pipeline)
     python scripts/time_stages.py evals/answers_v2.jsonl --n 38 --toggle retry --nominate
         # Step 4: retry off vs on. Use all 38: only questions that trigger a retry pay for it
+    python scripts/time_stages.py evals/answers_v2.jsonl --n 20 --toggle perpaper --nominate
+        # Step 4b: one shared chunk search vs one search per source paper
 
 Each question runs twice, once per setting, in alternating order (off-on, then on-off, ...)
 so warm-up and network drift don't favour either side. The embedding cache is cleared
@@ -22,6 +24,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+import arxiv_rag.evidence as evidence
 import arxiv_rag.graph as graph
 from arxiv_rag.embeddings import embed_query
 from arxiv_rag.graph import run_query
@@ -30,13 +33,16 @@ parser = argparse.ArgumentParser()
 parser.add_argument("evalset")
 parser.add_argument("--n", type=int, default=10)
 parser.add_argument("--snapshot", default="evals/snapshot_ids.txt")
-parser.add_argument("--toggle", choices=["nomination", "rewrite", "retry"], default="nomination",
+parser.add_argument("--toggle", choices=["nomination", "rewrite", "retry", "perpaper"],
+                    default="nomination",
                     help="which feature to compare off vs on")
 parser.add_argument("--nominate", action="store_true",
                     help="keep nomination on in both arms (use with --toggle rewrite)")
 args = parser.parse_args()
-FLAG = {"nomination": "USE_NOMINATION",
-        "rewrite": "USE_REWRITE", "retry": "USE_RETRY"}[args.toggle]
+# (module that reads the flag, flag name)
+FLAG = {"nomination": (graph, "USE_NOMINATION"), "rewrite": (graph, "USE_REWRITE"),
+        "retry": (graph, "USE_RETRY"),
+        "perpaper": (evidence, "USE_PER_PAPER_CHUNKS")}[args.toggle]
 graph.USE_NOMINATION = args.nominate
 
 rows = [json.loads(l) for l in Path(args.evalset).read_text(encoding="utf-8-sig").splitlines()
@@ -47,7 +53,7 @@ if args.snapshot and Path(args.snapshot).exists():
 stages = {False: defaultdict(list), True: defaultdict(list)}
 for i, r in enumerate(rows):
     for flag in ((False, True) if i % 2 == 0 else (True, False)):
-        setattr(graph, FLAG, flag)
+        setattr(*FLAG, flag)
         getattr(embed_query, "cache_clear", lambda: None)()
         res = run_query(r["question"])
         for k, v in res["timings_ms"].items():

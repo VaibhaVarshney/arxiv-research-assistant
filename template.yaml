@@ -173,6 +173,10 @@ Resources:
           # Phase 3 Step 4: if the answer says a detail is missing, search the same papers once
           # more with a focused query and answer again (max 1 retry). Off until the evals say ship.
           USE_RETRY: "false"
+          # Phase 3 Step 4b: one chunk search per source paper instead of one shared search,
+          # so similar papers can't crowd each other out. Answer eval 90% -> 91%, b02 fixed,
+          # chunks stage +2 ms. Kill switch: "false" and redeploy.
+          USE_PER_PAPER_CHUNKS: "true"
           MIN_RELEVANCE: !Ref MinRelevance
       Events:
         Ask:
