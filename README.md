@@ -8,7 +8,7 @@ Ask something like *"What's new in RAG evaluation?"* or *"What retention did Gem
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB) ![AWS Lambda](https://img.shields.io/badge/AWS-Lambda-FF9900) ![Bedrock](https://img.shields.io/badge/Amazon-Bedrock-232F3E) ![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C) ![IaC](https://img.shields.io/badge/IaC-AWS%20SAM-232F3E)
 
-> **Status:** Phase 2 complete (full text, reranking, hybrid search, retrieval and answer evals). See the [roadmap](#roadmap) for what's next.
+> **Status:** Phase 3 in progress. Passage nomination and per-paper evidence search are live (answer accuracy ~73% → 91%). Query rewriting and an evidence-retry loop were built, measured, and left switched off. See the [roadmap](#roadmap).
 
 ---
 
@@ -17,7 +17,8 @@ Ask something like *"What's new in RAG evaluation?"* or *"What retention did Gem
 - **Runs itself.** A nightly schedule pulls new papers from cs.CL, cs.AI and cs.IR. Abstracts are indexed as soon as the file lands in S3, and full text follows through a rate-limited queue within the hour.
 - **Reads the whole paper.** arXiv's HTML versions are parsed into sections and chunked along section boundaries, so answers can quote numbers from result tables, not just the abstract.
 - **Two-stage ranking.** Vector search casts a wide net of 50 papers, then a cross-encoder reranker (Cohere Rerank 3.5) picks the ones that actually answer the question.
-- **Measured, not guessed.** A labelled eval set of 45 questions drove every change. One feature (hybrid search) was built, measured, and deliberately left switched off because it didn't earn its latency.
+- **Finds details buried in the body.** If a question asks about something only a paper's methods section mentions, a strong passage can pull that paper in even when its abstract doesn't match.
+- **Measured, not guessed.** Two labelled eval sets (45 retrieval questions, 38 answer questions over 6 papers) drove every change, with the ship rule written down before each run. Three features were built, measured, and deliberately left switched off because they didn't earn their cost.
 - **Says "I don't know."** A calibrated relevance threshold stops weak matches from reaching the LLM. If nothing passes, the model is never called.
 - **Grounded answers.** The model may only use retrieved abstracts and passages, must cite paper IDs, and every citation is checked in code.
 - **Cheap to run.** Full text for ~4,000 papers cost **under $1** to embed. A normal night costs a few cents.
@@ -65,23 +66,26 @@ flowchart LR
 ```mermaid
 flowchart TD
     START([start]) --> retrieve
-    retrieve -->|"at least one paper ≥ 0.15 relevance"| evidence
+    retrieve -->|"a paper passes on abstract or passage"| evidence
     retrieve -->|"nothing relevant"| no_evidence
     evidence --> generate
-    generate --> check_citations
+    generate -->|"answer complete"| check_citations
+    generate -.->|"MISSING: detail (flag off)"| refine
+    refine -.-> generate
     check_citations --> END([end])
     no_evidence --> END
 ```
 
 | Node | What it does |
 |---|---|
-| `retrieve` | Embeds the question, pulls the 50 nearest abstracts, reranks them with Cohere, and keeps up to 5 scoring at least 0.15 |
-| `evidence` | Searches the full-text chunks of **only those papers**, reranks the passages, and keeps the best 8 (at most 3 per paper) |
+| `retrieve` | Two searches side by side. **Abstract level:** the 50 nearest abstracts, reranked. **Passage level:** the 25 nearest full-text chunks from *any* paper, reranked. A paper becomes a source if its abstract scores at least 0.15 **or** its best passage scores at least 0.25. Up to 5 sources, at most 2 of them on a passage alone |
+| `evidence` | Searches the full-text chunks of **each source separately**, reranks the passages, and keeps the best 8 (at most 3 per paper) |
 | `generate` | Sends each abstract plus its passages, labelled by section, to the LLM with strict grounding and citation rules |
+| `refine` | *(Built, switched off.)* If the answer reports a missing detail, searches the same papers once more with a focused query and answers again. At most one retry |
 | `check_citations` | Flags any cited paper ID that wasn't among the retrieved papers |
 | `no_evidence` | Returns an honest "couldn't find enough" message without calling the LLM |
 
-Every stage degrades instead of failing. If the reranker is down, retrieval falls back to cosine similarity. If the chunk index is unavailable, answers use abstracts only.
+Every stage degrades instead of failing. If the reranker is down, retrieval falls back to cosine similarity. If the passage-level search fails, retrieval uses abstracts only. If the chunk index is unavailable, answers use abstracts only.
 
 ---
 
@@ -146,6 +150,76 @@ The two full-text misses happened at the **paper** level. Their details (which m
 
 ---
 
+## Phase 3: agentic retrieval, one measured step at a time
+
+Phase 2 left two known gaps: a paper whose abstract misses the point never reaches the top 5, and questions worded differently from the paper rank it low. Phase 3 tried five changes against them. Each one shipped behind a flag, with a ship rule written down before the eval ran.
+
+| Step | Change | Result | Decision |
+|---|---|---|---|
+| 1 | Bigger answer eval, with misses labelled by stage | 38 questions over 6 papers; baseline **~73%** | Foundation |
+| 2 | **Passage nomination** | **~73% → 90%**, paper-level misses 6 → 0 per run | **Shipped** |
+| 3 | Query rewriting (multi-query) | Identical on every retrieval metric; 90% vs 90% | Off |
+| 4 | Evidence retry loop | 0 of 3 target misses fixed | Off |
+| 4b | **Per-paper evidence search** | **90% → 91%**, one more question fixed, +75 ms | **Shipped** |
+
+*Answer accuracy is the share of 38 detail questions answered correctly, averaged over 3 runs each. Comparisons are always same-day runs, because the score moves by about ±2 questions between days.*
+
+### An answer eval that says *where* an answer broke
+
+Phase 2's answer eval had 8 questions from one paper. Phase 3 grew it to **38 questions across 6 papers** (a benchmark, a method paper, empirical studies), written with a small tool that pulls every number from a paper's body that isn't in its abstract. Each question is tagged by how it's phrased (*named*: uses the paper's own term; *described*: describes the topic like a real user) and where the answer lives (results, setup, table, appendix). Each one also records which chunks hold the answer.
+
+That label is what makes the eval useful. Every miss is put in exactly one bucket, in pipeline order:
+
+- **Paper miss:** the right paper never became a source (split into *cut* by the threshold, *near* at rank 6 to 50, or *far* outside the 50 candidates)
+- **Passage miss:** the paper was a source, but the passage with the answer never reached the LLM
+- **Generation miss:** the answer was in front of the LLM and it still got it wrong
+
+The baseline said exactly what to fix first: **6 of ~10 misses per run were paper misses**, all on details that live only in the paper body. And *near* was 0, so a bigger candidate window would fix nothing.
+
+### Passage nomination: shipped
+
+Asked *"Which model did the StateTrack-Bench authors use as their primary judge?"*, the old pipeline answered "couldn't find papers". The question's embedding is mostly about *LLM judges*, so vector search returned papers about LLM-as-a-judge, and StateTrack's abstract (about constraint retention) never made the top 50.
+
+The fix adds a second door into the sources. Alongside the abstract search, a second search runs over **every paper's full-text chunks**, reranked. If a paper has a passage that answers the question well, that passage can **nominate** the paper even when its abstract scores low. Chunk 18 literally says "The primary automated judge uses GPT-5.4".
+
+- **Paper misses went from 6 per run to 0,** and answer accuracy from ~73% to 90%.
+- **The passage threshold (0.25) was calibrated, not guessed.** Off-topic questions top out at a passage score of 0.098; real questions start at 0.15.
+- **At most 2 of the 5 sources can enter on a passage alone,** so broad questions, which abstracts serve better, aren't swamped.
+- **Cost:** the two searches run in parallel. Reranking 25 nominating chunks instead of 50 halves the text the reranker reads at the same accuracy, so the passage level now finishes alongside the abstract level. In an interleaved off/on test, nomination added ~0.2 s to retrieval.
+- **The trade-off, measured:** specific-question recall@5 rose from 0.90 to 0.95, while broad-question recall@5 fell from 0.50 to 0.46. Nomination also moved the vocabulary-mismatch example ("early-exit predictors" vs the paper's "halting heads") from rank 8 into the top 3, because the paper's *body* used the user's words.
+
+### Query rewriting: built, measured, left off
+
+Before searching, the LLM writes three paper-style phrasings of the question. Each searches the abstracts, and the pooled results are reranked against the **original** question, so a rewrite can only widen what's found, never decide what counts as relevant.
+
+It tied: identical hit@1, recall@5 and MRR, to three decimals, and 90% vs 90% on answers, for one extra LLM call and ~0.4 s per query. The rewrites showed why. The LLM can't supply vocabulary it doesn't know: for the "halting heads" question it only reshuffled the user's own words. Some rewrites were confidently wrong ("StateTrack-Bench" became *multi-object tracking in video*; a bike-chain question became *model compression techniques*). Off-topic scores didn't move at all, which is the design working: reranking against the original question made bad rewrites harmless.
+
+### Evidence retry loop: built, measured, left off
+
+With paper misses gone, every remaining miss was a passage miss. The idea: let the answering model end with `MISSING: <query>` when the detail isn't in its passages, then search the same papers once more with that focused query and answer again. This was the first loop in the LangGraph pipeline, capped at one retry.
+
+It fixed **0 of the 3** target questions. A small diagnostic (`scripts/rank_chunks.py`, which reranks every chunk of a paper against a query) showed why: the three misses had three different causes, and only one was something a retry could reach.
+
+| Miss | Where the answer chunk ranks | Real cause |
+|---|---|---|
+| Which model judged refusals? | 10th of 21, even for a focused query | **Chunking:** the one relevant sentence sits at the end of a chunk about something else |
+| Which GPT-5.5 snapshot? | 1st for a focused query | **Trigger:** the model answered "GPT-5.5" and considered that complete, so it never asked |
+| FP4 loss gap to BF16 | 1st under the reranker, yet never shown | **Candidate pool:** the shared chunk search filled up with chunks from a similar paper |
+
+It also caught a small-model habit: answers ending with `MISSING: None` when nothing was missing, which would have paid for a second LLM call on correct answers.
+
+### Per-paper evidence search: shipped
+
+The third row pointed to a structural fix. The evidence step ran **one** vector search across all source papers, so when two sources cover the same topic, one can take every slot. Now each source gets its **own** search, run in parallel, with the same total budget split evenly (2 papers: 20 chunks each; 5 papers: 16 each).
+
+The FP4 question went from 0/3 to 3/3, and accuracy from 90% to 91%, for ~75 ms on Lambda. One question went the other way: better coverage let a plausible but wrong table outrank the right passage for one of a paper's 3 slots. That's a ranking weakness the old pool happened to hide, so it's recorded as a limitation rather than tuned away.
+
+### A production bug no eval could catch
+
+Nomination worked on my laptop and silently did nothing in production. The logs showed why: S3 Vectors requires `s3vectors:GetVectors`, not just `QueryVectors`, for any search that returns metadata. The Lambda role had it for the abstract index but not the chunk index, so nomination failed and fell back to abstracts, exactly as designed, and invisibly. Every eval had run under my developer credentials. One line in `template.yaml` fixed it, and every deploy now ends with a smoke test that checks the response content, not just the status code.
+
+---
+
 ## Measured performance
 
 All numbers below come from real runs of this system, not estimates.
@@ -159,6 +233,8 @@ All numbers below come from real runs of this system, not estimates.
 | BM25 index rebuild, 3,717 papers | 5.5 s, 124 MB memory, 1.0 MB gzipped |
 | Query latency, Phase 1 (warm Lambda) | ~1.3 s (retrieve ~290 ms, generate ~1.0 s) |
 | Query latency, Phase 2 (laptop, end to end) | ~3.6 to 4.9 s (search, paper rerank, chunk search, passage rerank, generate) |
+| Query latency, Phase 3 (warm Lambda, end to end) | ~2.2 to 3.8 s; retrieval ~0.7 s with both levels in parallel, the rest is mostly generation |
+| Answer accuracy, 38 detail questions | ~73% (Phase 2 pipeline) → 90% (nomination) → 91% (per-paper evidence) |
 | Tokens per query, Phase 2 | ~1,400 to 3,600 in / ~100 out |
 | Query latency, cold start | ~6.2 s (1.1 s container init + ~3.5 s importing LangGraph) |
 | Failure to alert email | ~2 min after the final retry |
@@ -205,6 +281,16 @@ All numbers below come from real runs of this system, not estimates.
 
 ## What I learned
 
+### Phase 3
+
+- **Label where an answer breaks, not just whether.** Splitting misses into paper, passage and generation turned "73%" into a to-do list, and showed that a bigger candidate window would have fixed nothing.
+- **A diagnosis beats a fix.** The retry loop failed on three questions for three different reasons. Ten minutes with a script that ranks every chunk of a paper explained more than another round of tuning would have.
+- **Design for the LLM being wrong.** Some query rewrites were confidently wrong. Because the reranker always judges against the original question, they cost nothing.
+- **A tie means no.** Rewriting looked smart and tied on every metric. With the rule written down first, that read as "don't pay for it", not "almost".
+- **Your laptop is not production.** Evals ran under my permissions, so a missing IAM action only showed up as a silent fallback in production logs.
+- **Latency moves more than accuracy.** The same reranker call took 0.3 s one day and 2.9 s another. Only compare latency within one run that alternates the settings.
+- **Better recall can expose ranking errors.** Giving every paper fair candidates fixed one question and broke another, because a plausible wrong table finally reached the reranker.
+
 ### Phase 2
 
 - **An eval quietly favours whichever retriever produced its labels.** Labelling broad questions from vector search's results alone made vector search look better than it was. Pooling from BM25 too added 25 relevant papers.
@@ -228,12 +314,15 @@ All numbers below come from real runs of this system, not estimates.
 
 ## Known limitations
 
-- **Two-level retrieval can't find a paper whose abstract misses the point.** If the detail you ask about only appears in the body, the paper may never reach the top 5 (2 of 8 detail questions failed this way). Letting strong chunk matches nominate papers is the planned fix.
-- **Vocabulary mismatch.** A question phrased in different terms from the paper can rank it low, and neither the reranker nor BM25 bridges that gap.
-- **The answer eval is small:** 8 questions from one paper. It shows the mechanism, not overall accuracy.
+- **Sentences buried in off-topic chunks.** If the one relevant sentence sits inside a chunk about something else, no query surfaces it. Smaller chunks or sentence-level scoring would help.
+- **Partial answers the model believes are complete.** Asked for a model *snapshot*, it answers with the model *name*. Catching that needs a separate grader call on every query.
+- **Plausible wrong passages.** With 3 passages per paper, a related table can outrank the passage that holds the answer.
+- **Vocabulary mismatch is only partly solved.** Nomination helps when the paper's body uses the user's words; query rewriting didn't help when it doesn't.
+- **Broad questions:** recall@5 is 0.43 to 0.46 depending on the day. Nomination traded a little broad recall for much better detail answers.
+- **The answer eval is 38 questions over 6 papers.** It shows clear differences, not small ones, and it has no comparison questions yet.
 - **About 7% of papers have no HTML version** and stay abstract-only.
 - **Long appendices are capped** at 15 chunks per paper, so some proofs and extra tables aren't searchable.
-- **Phase 2 latency is ~3 to 5 s** (measured from a laptop). Two rerank calls and the chunk search add up, and streaming is planned for Phase 5.
+- **Latency is ~2 to 4 s** in production, mostly generation. Streaming is planned for Phase 5.
 - **Coverage is limited** to three arXiv categories and to papers indexed since the project started.
 
 ---
@@ -255,17 +344,22 @@ arxiv-research-assistant/
 │       ├── bm25.py              # Pure-Python BM25 inverted index (S3 or local)
 │       ├── fulltext.py          # arXiv HTML fetch, LaTeXML parser, section-aware chunker
 │       ├── fulltext_worker.py   # Queue worker: polite fetching, chunk indexing, backfill
-│       ├── evidence.py          # Two-level retrieval: best passages from the top papers
+│       ├── nominate.py          # Passage nomination: full-text chunks can nominate papers
+│       ├── rewrite.py           # Query rewriting (built, off by default)
+│       ├── evidence.py          # Best passages from the source papers, one search per paper
 │       ├── llm.py               # Grounded prompt, Bedrock Converse call, answer cleanup
-│       └── graph.py             # LangGraph pipeline
+│       └── graph.py             # LangGraph pipeline (incl. the retry loop, off by default)
 ├── scripts/                     # Local CLI
 │   ├── fetch.py, index.py, search.py, ask.py
 │   ├── build_bm25.py            # Build the keyword index locally
 │   ├── probe_fulltext.py        # Inspect how real papers parse and chunk
 │   ├── fulltext_local.py        # Index cached papers' full text from a laptop
 │   ├── eval_seed.py, eval_label.py, eval_snapshot.py
-│   ├── eval_retrieval.py        # Retrieval eval: vector | bm25 | hybrid | rerank | hybrid_rerank
-│   └── eval_answers.py          # Answer eval: abstracts only vs full text
+│   ├── eval_retrieval.py        # Retrieval eval: vector | bm25 | hybrid | rerank | rerank_nominate | ...
+│   ├── eval_answers.py          # Answer eval: every miss bucketed as paper / passage / generation
+│   ├── eval_draft.py            # Build answer-eval questions from a paper's indexed text
+│   ├── time_stages.py           # Per-stage latency, feature off vs on, interleaved
+│   └── rank_chunks.py           # Where does the right passage rank? (passage-miss diagnosis)
 ├── evals/                       # Labelled question sets, frozen corpus snapshot, results
 ├── docs/index.html              # Web UI (served by GitHub Pages)
 ├── events/                      # Test events (incl. BM25 rebuild and full-text backfill)
@@ -315,14 +409,15 @@ sam remote invoke IndexFunction --event-file events/backfill-fulltext.json   # q
 
 Confirm the SNS subscription email so failure alerts reach you. Then put the `ApiUrl` from the deploy outputs into `API_URL` in `docs/index.html`, and add your site's address to the `AllowedOrigins` parameter.
 
-Feature flags on the query function: `USE_RERANK`, `USE_HYBRID` and `USE_FULLTEXT` (all `"true"`/`"false"`), plus the `MinRelevance` template parameter.
+Feature flags on the query function (all `"true"`/`"false"`): `USE_RERANK`, `USE_FULLTEXT`, `USE_NOMINATION` and `USE_PER_PAPER_CHUNKS` are on; `USE_HYBRID`, `USE_REWRITE` and `USE_RETRY` are off. Plus the `MinRelevance` template parameter. After a deploy, ask a question that needs full text and check the response's sources and passages, not just the status code.
 
 ### Evaluate
 
 ```bash
-python scripts/eval_retrieval.py evals/retrieval_v1.jsonl --mode rerank
-python scripts/eval_retrieval.py evals/retrieval_v1.jsonl --mode hybrid_rerank
-python scripts/eval_answers.py evals/answers_v1.jsonl
+python scripts/eval_retrieval.py evals/retrieval_v1.jsonl --mode rerank_nominate
+python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate --per-paper --show
+python scripts/time_stages.py evals/answers_v2.jsonl --toggle perpaper --nominate
+python scripts/rank_chunks.py <arxiv_id> <answer_chunk> "<question>"
 ```
 
 ### API
@@ -347,7 +442,7 @@ aws lambda put-function-concurrency --function-name <QueryFunctionName> --reserv
 
 - [x] **Phase 1:** Abstracts-only RAG with citations, nightly ingestion, public API and web UI
 - [x] **Phase 2:** Full paper text with structure-aware chunking, reranking, hybrid search (built and evaluated, off by default), retrieval and answer evals
-- [ ] **Phase 3:** Agentic retrieval: search again when evidence is thin, rewrite queries, let strong passages nominate papers, compare papers and answer multi-step questions
+- [ ] **Phase 3:** Agentic retrieval. Done: bigger answer eval, passage nomination (shipped), query rewriting and evidence retry (measured, off), per-paper evidence search (shipped). Next: comparison and multi-step questions
 - [ ] **Phase 4:** Weekly email digest on followed topics
 - [ ] **Phase 5:** Broader automated evals (larger answer set, faithfulness, citation accuracy), model comparison and response streaming
 
@@ -357,7 +452,7 @@ aws lambda put-function-concurrency --function-name <QueryFunctionName> --reserv
 
 **AWS:** Lambda, API Gateway (HTTP API), S3, S3 Vectors, Bedrock (Titan Text Embeddings V2, Nova 2 Lite, Cohere Rerank 3.5), EventBridge Scheduler, SQS, SNS, CloudWatch, IAM, CloudFormation via SAM
 **Application:** Python 3.13, LangGraph, boto3, feedparser, Beautiful Soup
-**Retrieval:** dense vectors, cross-encoder reranking, BM25 with Reciprocal Rank Fusion, two-level (paper then passage) retrieval
+**Retrieval:** dense vectors, cross-encoder reranking, BM25 with Reciprocal Rank Fusion, two-level (paper then passage) retrieval, passage nomination, multi-query rewriting, a bounded LangGraph retry loop
 **Frontend:** Plain HTML, CSS and JavaScript on GitHub Pages
 
 ---
