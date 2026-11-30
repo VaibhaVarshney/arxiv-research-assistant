@@ -11,6 +11,10 @@ Modes:  vector | bm25 | hybrid (vector+bm25, RRF) | rerank (vector -> rerank)
                         Its threshold check calibrates MIN_NOMINATION.
         rerank_nominate (Phase 3 Step 2) abstract rerank + passage nomination, merged exactly
                         as graph.py does it. Compare against --mode rerank.
+        rerank_rewrite  (Phase 3 Step 3) original + LLM rewrites search the abstracts, the pool
+                        is reranked against the original question. Compare against rerank.
+        rerank_nominate_rewrite  both: the production pipeline once Step 3 ships.
+                        Compare against rerank_nominate. --show-rewrites prints the rewrites.
 BM25 modes need the local index first:  python scripts/build_bm25.py
 
 Metrics (higher is better unless noted):
@@ -48,6 +52,7 @@ from pathlib import Path
 
 from arxiv_rag.config import RERANK_CANDIDATES
 from arxiv_rag.nominate import merge, nominate
+from arxiv_rag.rewrite import pool_candidates, rewrite_queries, search_rewrites
 from arxiv_rag.rerank import rerank as rerank_hits
 from arxiv_rag.retrieval import bm25_search, hybrid_search, search
 
@@ -90,13 +95,44 @@ def rerank_nominate(question: str, k: int) -> list[tuple[str, float]]:
                   if snapshot is None or h["key"] in snapshot]
     ranked = rerank_hits(question, candidates, len(candidates))
     # fetch=no-op: the eval only needs the order, not the abstracts
-    ordered, _ = merge(ranked, nominate(question, allowed=snapshot), fetch=lambda ids: {})
+    ordered, _ = merge(ranked, nominate(
+        question, allowed=snapshot), fetch=lambda ids: {})
+    return [(e["key"], e["score"]) for e in ordered[:k]]
+
+
+# question -> rewrites, saved with the results
+REWRITES: dict[str, list[str]] = {}
+
+
+def _in_snapshot(hits: list[dict]) -> list[dict]:
+    return [h for h in hits if snapshot is None or h["key"] in snapshot]
+
+
+def _rewrite_pool(question: str) -> list[dict]:
+    """Same pooling as graph.py: original top 50 + top REWRITE_K per rewrite, max 100."""
+    queries = rewrite_queries(question)["queries"]
+    REWRITES[question] = queries
+    extra = search_rewrites(queries, lambda q, k: _in_snapshot(search(q, k)))
+    return pool_candidates(_in_snapshot(search(question, RERANK_CANDIDATES)), extra)
+
+
+def rerank_rewrite(question: str, k: int) -> list[tuple[str, float]]:
+    candidates = _rewrite_pool(question)
+    return [(h["key"], h["rerank_score"]) for h in rerank_hits(question, candidates, k)]
+
+
+def rerank_nominate_rewrite(question: str, k: int) -> list[tuple[str, float]]:
+    candidates = _rewrite_pool(question)
+    ranked = rerank_hits(question, candidates, len(candidates))
+    ordered, _ = merge(ranked, nominate(
+        question, allowed=snapshot), fetch=lambda ids: {})
     return [(e["key"], e["score"]) for e in ordered[:k]]
 
 
 RETRIEVERS = {"vector": vector, "bm25": bm25, "hybrid": hybrid, "rerank": rerank,
               "hybrid_rerank": hybrid_rerank, "passages": passages,
-              "rerank_nominate": rerank_nominate}
+              "rerank_nominate": rerank_nominate, "rerank_rewrite": rerank_rewrite,
+              "rerank_nominate_rewrite": rerank_nominate_rewrite}
 
 
 def score_one(ranked: list[tuple[str, float]], relevant: set[str]) -> dict:
@@ -146,6 +182,8 @@ parser.add_argument("--k", type=int, default=20,
                     help="how deep to look for the relevant paper")
 parser.add_argument("--snapshot", default="evals/snapshot_ids.txt",
                     help="file of arXiv IDs the labels were made against ('' to disable)")
+parser.add_argument("--show-rewrites", action="store_true",
+                    help="rewrite modes: print each question's rewrites under its row")
 args = parser.parse_args()
 
 snapshot = None
@@ -166,7 +204,8 @@ for q in questions:
         ranked = [(pid, s) for pid, s in ranked if pid in snapshot]
     latencies.append((time.perf_counter() - t0) * 1000)
     results.append({"id": q["id"], "type": q.get("type", "specific"), "question": q["question"],
-                    **score_one(ranked, set(q["relevant"]))})
+                    **score_one(ranked, set(q["relevant"])),
+                    **({"rewrites": REWRITES[q["question"]]} if q["question"] in REWRITES else {})})
 
 print(f"\n{'id':<5} {'type':<9} {'rank':>4} {'margin':>7}  question   (for 'none' rows, rank = top score)")
 for r in results:
@@ -175,6 +214,9 @@ for r in results:
         rank = f"{r['top_score']:.2f}" if r["top_score"] is not None else "-"
     margin = f"{r['margin']:+.3f}" if r["margin"] is not None else "   n/a"
     print(f"{r['id']:<5} {r['type']:<9} {rank:>4} {margin:>7}  {r['question'][:60]}")
+    if args.show_rewrites:
+        for rw in r.get("rewrites", []):
+            print(f"{'':<27} -> {rw[:90]}")
 
 summary = {}
 answerable = [r for r in results if r["type"] != "none"]

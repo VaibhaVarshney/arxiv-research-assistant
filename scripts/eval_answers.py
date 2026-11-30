@@ -6,6 +6,7 @@ Answer eval: does the pipeline give the RIGHT detail, and if not, WHERE did it b
     python scripts/eval_answers.py evals/answers_v2.jsonl --modes abstracts,fulltext
     python scripts/eval_answers.py evals/answers_v2.jsonl --ids b01,b02 --show
     python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate     # Phase 3 Step 2
+    python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate --rewrite   # Step 3
 
 Each question asks for a specific detail and lists strings a correct answer must ALL contain
 (an item can be a list of alternatives, any one of which counts).
@@ -41,7 +42,7 @@ from pathlib import Path
 
 import arxiv_rag.graph as graph
 from arxiv_rag.config import (CHUNKS_PER_SOURCE, LLM_MODEL_ID, MAX_SOURCES, MIN_RELEVANCE,
-                              NOMINATION_CHUNKS)
+                              NOMINATION_CHUNKS, REWRITE_K, REWRITE_N)
 from arxiv_rag.graph import run_query
 
 REFUSAL = re.compile(r"(does|do) not (specify|mention|report|provide|state|include)|"
@@ -83,6 +84,8 @@ def diagnose(row: dict, res: dict, mode: str) -> dict:
         bucket = "gen_miss"
     return {"id": row["id"], "bucket": bucket, "pass": ok, "paper_rank": rank,
             "via": (src or {}).get("via"),
+            "via_rewrite": "rewrite" in ((src or {}).get("found_by") or []),
+            "rewrites": res.get("rewrite", {}).get("queries", []),
             "miss_kind": None if bucket != "paper_miss" else
             ("far" if rank is None else "cut" if rank <= MAX_SOURCES else "near"),
             "gold_chunks": gold, "got_chunks": got_chunks,
@@ -109,6 +112,8 @@ parser.add_argument("--show", action="store_true",
                     help="print every failing answer")
 parser.add_argument("--nominate", action="store_true",
                     help="turn on passage nomination (USE_NOMINATION) for this run")
+parser.add_argument("--rewrite", action="store_true",
+                    help="turn on query rewriting (USE_REWRITE) for this run")
 args = parser.parse_args()
 
 path = Path(args.evalset)
@@ -130,11 +135,14 @@ if args.snapshot and Path(args.snapshot).exists():
     graph.ALLOWED_IDS = set(Path(args.snapshot).read_text().split())
 if args.nominate:
     graph.USE_NOMINATION = True
+if args.rewrite:
+    graph.USE_REWRITE = True
 modes = args.modes.split(",")
 n_calls = len(rows) * len(modes) * args.repeat
 print(f"{len(rows)} questions x {len(modes)} mode(s) x {args.repeat} repeat(s) = {n_calls} queries "
       f"(~{n_calls * 4 // 60 + 1} min). snapshot={'on' if graph.ALLOWED_IDS else 'off'}  "
-      f"nomination={'on' if graph.USE_NOMINATION else 'off'}")
+      f"nomination={'on' if graph.USE_NOMINATION else 'off'}  "
+      f"rewrite={'on' if graph.USE_REWRITE else 'off'}")
 
 # runs[mode][repeat] = [diagnosis per row]
 runs = {m: [] for m in modes}
@@ -164,6 +172,8 @@ for mode in modes:
             outcome += f"  ({diags[0]['miss_kind']})"
         if any(d["via"] == "passage" for d in diags):
             outcome += "  [paper got in via passage]"
+        if any(d["via_rewrite"] for d in diags):
+            outcome += "  [paper found only by a rewrite]"
         print(f"{r['id']:<5} {r['paper']:<11} {r.get('anchor', '?'):<9} {r.get('where', '?'):<8} "
               f"{rank or '-':>4}  {n_pass}/{args.repeat:<5} {outcome}")
         if args.show and n_pass < args.repeat:
@@ -190,7 +200,8 @@ for mode in modes:
          "paper_miss_kinds": {k: round(kinds[k] / args.repeat, 1) for k in ("cut", "near", "far")},
          "avg_tokens_in": sum(d["tokens_in"] for d in flat) // len(flat),
          "median_ms": statistics.median(d["ms"] for d in flat),
-         "via_passage": round(sum(d["via"] == "passage" for d in flat) / args.repeat, 1)}
+         "via_passage": round(sum(d["via"] == "passage" for d in flat) / args.repeat, 1),
+         "via_rewrite": round(sum(d["via_rewrite"] for d in flat) / args.repeat, 1)}
     for key in ("anchor", "where", "paper"):
         groups = defaultdict(list)
         for run in runs[mode]:
@@ -208,6 +219,9 @@ for mode in modes:
     k = s["paper_miss_kinds"]
     if graph.USE_NOMINATION:
         print(f"  gold paper got in via a passage: {s['via_passage']} per run")
+    if graph.USE_REWRITE:
+        print(
+            f"  gold paper found only by a rewrite: {s['via_rewrite']} per run")
     print(f"  misses per run: paper {b['paper_miss']} (cut {k['cut']}, near {k['near']}, far {k['far']}), "
           f"passage {b['passage_miss']}, generation {b['gen_miss']}")
     for key in ("anchor", "where", "paper"):
@@ -216,7 +230,8 @@ for mode in modes:
 
 out_dir = Path("evals/results")
 out_dir.mkdir(parents=True, exist_ok=True)
-tag = "+".join(modes) + ("_nominate" if graph.USE_NOMINATION else "")
+tag = "+".join(modes) + ("_nominate" if graph.USE_NOMINATION else "") + \
+    ("_rewrite" if graph.USE_REWRITE else "")
 out_file = out_dir / f"answers_{tag}_{time.strftime('%Y%m%d_%H%M%S')}.json"
 out_file.write_text(json.dumps({
     "evalset": str(path), "commit": git_commit(), "model": LLM_MODEL_ID,
@@ -224,7 +239,8 @@ out_file.write_text(json.dumps({
               "MIN_RELEVANCE": MIN_RELEVANCE, "MAX_SOURCES": MAX_SOURCES,
               "snapshot": bool(graph.ALLOWED_IDS), "USE_NOMINATION": graph.USE_NOMINATION,
               "MIN_NOMINATION": graph.MIN_NOMINATION,
-              "NOMINATION_CHUNKS": NOMINATION_CHUNKS, "CHUNKS_PER_SOURCE": CHUNKS_PER_SOURCE},
+              "NOMINATION_CHUNKS": NOMINATION_CHUNKS, "CHUNKS_PER_SOURCE": CHUNKS_PER_SOURCE,
+              "USE_REWRITE": graph.USE_REWRITE, "REWRITE_N": REWRITE_N, "REWRITE_K": REWRITE_K},
     "repeat": args.repeat, "summary": summary,
     "runs": {m: [[{k: v for k, v in d.items()} for d in run] for run in runs[m]] for m in modes},
 }, indent=2), encoding="utf-8")

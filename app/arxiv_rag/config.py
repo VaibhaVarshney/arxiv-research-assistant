@@ -62,6 +62,18 @@ MIN_NOMINATION = float(os.getenv("MIN_NOMINATION", "0.25"))
 # at most this many of the MAX_SOURCES papers may enter through a passage alone
 MAX_NOMINATED = int(os.getenv("MAX_NOMINATED", "2"))
 
+# Query rewriting (Phase 3, Step 3): the LLM writes a few paper-style phrasings of the
+# question, each one searches the abstracts too, and the pool is reranked against the
+# ORIGINAL question. See rewrite.py.
+USE_REWRITE = os.getenv("USE_REWRITE", "false").lower(
+) == "true"   # off until the evals say so
+# rewrites per question
+REWRITE_N = int(os.getenv("REWRITE_N", "3"))
+# abstract hits per rewrite
+REWRITE_K = int(os.getenv("REWRITE_K", "15"))
+REWRITE_MODEL_ID = os.getenv("REWRITE_MODEL_ID", LLM_MODEL_ID)
+REWRITE_MAX_TOKENS = 200
+
 # Hybrid search (Phase 2, Step 3)
 USE_HYBRID = os.getenv("USE_HYBRID", "false").lower(
 ) == "true"   # off by default: see Step 3 eval

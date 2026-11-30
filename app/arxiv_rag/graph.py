@@ -7,6 +7,10 @@ The RAG pipeline as a LangGraph graph.
 Step 4c: "evidence" searches the full-text chunks of the papers retrieve picked, and
 hands the best passages to generate alongside each abstract (two-level retrieval).
 
+Phase 3, Step 3: with USE_REWRITE, the LLM also writes a few paper-style phrasings of the
+question (in parallel with the searches below); each one searches the abstracts too, and
+the pooled candidates are reranked against the ORIGINAL question. See rewrite.py.
+
 Phase 3, Step 2: with USE_NOMINATION, retrieve also searches full-text chunks of every
 paper (in parallel) and lets a strong passage nominate its paper. See nominate.py.
 
@@ -25,12 +29,13 @@ from langgraph.graph import END, START, StateGraph
 
 from .config import (CANDIDATES_K, LLM_MODEL_ID, MAX_SOURCES, MIN_NOMINATION, MIN_RELEVANCE,
                      MIN_SIMILARITY, RERANK_CANDIDATES, USE_FULLTEXT, USE_HYBRID, USE_NOMINATION,
-                     USE_RERANK, log)
+                     USE_RERANK, USE_REWRITE, log)
 from .embeddings import embed_query
 from .evidence import gather_evidence
 from .llm import generate_answer
 from .nominate import merge, nominate
 from .rerank import rerank
+from .rewrite import pool_candidates, rewrite_queries, search_rewrites
 from .retrieval import hybrid_search, search
 
 CITATION_PATTERN = re.compile(r"\[(\d{4}\.\d{4,5})\]")
@@ -61,6 +66,9 @@ class RAGState(TypedDict, total=False):
     passages: dict
     # Step 2: {arxiv_id: [chunk hits]} that nominated each source (only papers that are sources)
     nominated: dict
+    # Step 3: the LLM's alternative phrasings of the question ([] if off or failed)
+    rewrites: list
+    rewrite_tokens: dict
 
 
 def _similarity(hit: dict) -> float | None:
@@ -81,22 +89,48 @@ def _ms(t0: float) -> int:
     return round((time.perf_counter() - t0) * 1000)
 
 
-def _abstract_level(q, cat, since) -> dict:
-    """Level 1 as in Phase 2: candidates by abstract, reranked. ranked=None if the reranker failed."""
+def _rewrite(q) -> dict:
+    """Step 3: alternative phrasings from the LLM. Never fatal: an error means no rewrites."""
+    t0 = time.perf_counter()
+    try:
+        out = rewrite_queries(q)
+    except Exception as e:
+        log("rewrite_failed", error=repr(e))
+        out = {"queries": [], "input_tokens": 0, "output_tokens": 0}
+    return {**out, "ms": _ms(t0)}
+
+
+def _abstract_level(q, cat, since, rewrite_future=None) -> dict:
+    """Level 1: candidates by abstract, reranked. ranked=None if the reranker failed.
+
+    With a rewrite_future (Step 3), it waits for the rewrites once its own search is done,
+    searches with each of them too, and reranks the pooled candidates against q itself.
+    """
     t0 = time.perf_counter()
     candidates = _restrict(_gather(q, cat, since, RERANK_CANDIDATES))
     t_search = _ms(t0)
+    timings, rewrites = {"search": t_search}, None
+    if rewrite_future is not None:
+        rewrites = rewrite_future.result()      # usually already done or nearly done
+        timings["rewrite_wait"] = _ms(t0) - t_search
+        t1 = time.perf_counter()
+        extra = search_rewrites(rewrites["queries"],
+                                lambda rq, k: _restrict(_gather(rq, cat, since, k)))
+        candidates = pool_candidates(candidates, extra)
+        timings["rewrite_search"] = _ms(t1)
+    t_rerank = time.perf_counter()
     try:
         # Score all candidates, not just the top 5. Same price (Cohere is billed per
         # query of up to 100 docs, not per result), and Phase 3 needs the full ranking:
         # where did the right paper land, and what's just below the cut?
+        # always the ORIGINAL question
         ranked = rerank(q, candidates, len(candidates))
     except Exception as e:
         # Degrade, don't fail: a vector-only answer beats a 500 error.
         log("rerank_failed", error=repr(e))
         ranked = None
-    return {"candidates": candidates, "ranked": ranked,
-            "timings_ms": {"search": t_search, "rerank": _ms(t0) - t_search}}
+    return {"candidates": candidates, "ranked": ranked, "rewrites": rewrites,
+            "timings_ms": {**timings, "rerank": _ms(t_rerank)}}
 
 
 def _passage_level(q, cat, since) -> dict:
@@ -115,20 +149,33 @@ def retrieve(state: RAGState) -> RAGState:
     q, cat, since = state["question"], state.get(
         "category"), state.get("since")
     if USE_RERANK:
-        if USE_NOMINATION:
-            embed_query(q)      # embed once here; both searches below hit the cache
-            with ThreadPoolExecutor(max_workers=2) as pool:     # the two levels run side by side
-                fut_a = pool.submit(_abstract_level, q, cat, since)
-                fut_p = pool.submit(_passage_level, q, cat, since)
-                level1, level_p = fut_a.result(), fut_p.result()
+        no_passages = {"nominated": {}, "timings_ms": {}}
+        if USE_NOMINATION or USE_REWRITE:
+            # embed once here; every search of q below hits the cache
+            embed_query(q)
+            # Everything that doesn't depend on something else starts at once: the rewrite
+            # LLM call, the abstract level and the passage level.
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fut_r = pool.submit(_rewrite, q) if USE_REWRITE else None
+                fut_a = pool.submit(_abstract_level, q, cat, since, fut_r)
+                fut_p = pool.submit(_passage_level, q, cat,
+                                    since) if USE_NOMINATION else None
+                level1 = fut_a.result()
+                level_p = fut_p.result() if fut_p else no_passages
         else:
-            level1, level_p = _abstract_level(q, cat, since), {"nominated": {}, "timings_ms": {}}
+            level1, level_p = _abstract_level(q, cat, since), no_passages
         timings = {**level1["timings_ms"], **level_p["timings_ms"]}
+        rw = level1.get("rewrites")
+        if rw:
+            timings["rewrite"] = rw["ms"]
         if level1["ranked"] is not None:
             ordered, sources = merge(level1["ranked"], level_p["nominated"])
             keep = {s["key"] for s in sources}
             return {"candidates": ordered, "sources": sources, "reranked": True,
                     "nominated": {pid: hits for pid, hits in level_p["nominated"].items() if pid in keep},
+                    "rewrites": rw["queries"] if rw else [],
+                    "rewrite_tokens": {"input_tokens": rw["input_tokens"],
+                                       "output_tokens": rw["output_tokens"]} if rw else None,
                     "timings_ms": {**timings, "retrieve": _ms(t0)}}
         candidates = level1["candidates"]
     else:
@@ -151,7 +198,8 @@ def evidence(state: RAGState) -> RAGState:
         return {"passages": {}}
     # The chunks that nominated a paper are added to its chunk search, so the passage that
     # got the paper in is always considered for the LLM.
-    extra = [h for hits in (state.get("nominated") or {}).values() for h in hits]
+    extra = [h for hits in (state.get("nominated") or {}).values()
+             for h in hits]
     try:
         ev = gather_evidence(state["question"], state["sources"], extra)
     except Exception as e:
@@ -225,7 +273,8 @@ def run_query(question: str, category: str | None = None, since: int | None = No
         return {"id": hit["key"], "title": m["title"], "url": m["abs_url"],
                 "published_date": m["published_date"],
                 "similarity": round(_similarity(hit), 3) if "distance" in hit else None,
-                "found_by": [name for name, key in (("vector", "vector_rank"), ("bm25", "bm25_rank"))
+                "found_by": [name for name, key in (("vector", "vector_rank"), ("bm25", "bm25_rank"),
+                                                    ("rewrite", "rewrite_only"))
                              if hit.get(key)] or None,
                 "relevance": round(hit["rerank_score"], 3) if "rerank_score" in hit else None,
                 # Step 2: how the paper got in. "passage" = its abstract alone wouldn't have.
@@ -255,10 +304,16 @@ def run_query(question: str, category: str | None = None, since: int | None = No
         "nomination": {"enabled": USE_NOMINATION, "min_passage_relevance": MIN_NOMINATION,
                        "papers_via_passage": sum(1 for s in state.get("sources", [])
                                                  if not s.get("via_abstract", True))},
+        "rewrite": {"enabled": USE_REWRITE, "queries": state.get("rewrites", []),
+                    "usage": state.get("rewrite_tokens"),
+                    # sources that only a rewrite found (the original question's search missed them)
+                    "papers_via_rewrite": sum(1 for s in state.get("sources", [])
+                                              if s.get("rewrite_only"))},
     }
     if debug:
         out["ranking"] = [{"id": c["key"],
                            "score": round(c.get("score", c.get("rerank_score", _similarity(c) or 0)), 3),
-                           "abstract": c.get("abstract_score"), "passage": c.get("passage_score")}
+                           "abstract": c.get("abstract_score"), "passage": c.get("passage_score"),
+                           "rewrite_only": bool(c.get("rewrite_only"))}
                           for c in state.get("candidates", [])]
     return out
