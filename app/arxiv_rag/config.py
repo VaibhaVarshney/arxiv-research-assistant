@@ -74,6 +74,16 @@ REWRITE_K = int(os.getenv("REWRITE_K", "15"))
 REWRITE_MODEL_ID = os.getenv("REWRITE_MODEL_ID", LLM_MODEL_ID)
 REWRITE_MAX_TOKENS = 200
 
+# Evidence retry (Phase 3, Step 4): when the answer says a detail is missing from the
+# passages, search the same papers' chunks once more with a focused query and answer again.
+USE_RETRY = os.getenv("USE_RETRY", "false").lower(
+) == "true"     # off until the evals say so
+# one extra search, never a loop
+MAX_RETRIES = 1
+# fresh passages a retry may add
+RETRY_PASSAGES = int(os.getenv("RETRY_PASSAGES", "4"))
+RETRY_PER_PAPER = 2
+
 # Hybrid search (Phase 2, Step 3)
 USE_HYBRID = os.getenv("USE_HYBRID", "false").lower(
 ) == "true"   # off by default: see Step 3 eval

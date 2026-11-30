@@ -170,6 +170,9 @@ Resources:
           # Phase 3 Step 3: the LLM writes paper-style rephrasings of the question that also
           # search the abstracts (see rewrite.py). Off until the evals say ship.
           USE_REWRITE: "false"
+          # Phase 3 Step 4: if the answer says a detail is missing, search the same papers once
+          # more with a focused query and answer again (max 1 retry). Off until the evals say ship.
+          USE_RETRY: "false"
           MIN_RELEVANCE: !Ref MinRelevance
       Events:
         Ask:

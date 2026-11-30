@@ -5,6 +5,8 @@ Where does the time go? Per-stage latency with passage nomination off vs on.
     python scripts/time_stages.py evals/answers_v2.jsonl --n 20
     python scripts/time_stages.py evals/answers_v2.jsonl --toggle rewrite --nominate
         # Step 3: rewriting off vs on, with nomination on in both (the production pipeline)
+    python scripts/time_stages.py evals/answers_v2.jsonl --n 38 --toggle retry --nominate
+        # Step 4: retry off vs on. Use all 38: only questions that trigger a retry pay for it
 
 Each question runs twice, once per setting, in alternating order (off-on, then on-off, ...)
 so warm-up and network drift don't favour either side. The embedding cache is cleared
@@ -28,12 +30,13 @@ parser = argparse.ArgumentParser()
 parser.add_argument("evalset")
 parser.add_argument("--n", type=int, default=10)
 parser.add_argument("--snapshot", default="evals/snapshot_ids.txt")
-parser.add_argument("--toggle", choices=["nomination", "rewrite"], default="nomination",
+parser.add_argument("--toggle", choices=["nomination", "rewrite", "retry"], default="nomination",
                     help="which feature to compare off vs on")
 parser.add_argument("--nominate", action="store_true",
                     help="keep nomination on in both arms (use with --toggle rewrite)")
 args = parser.parse_args()
-FLAG = {"nomination": "USE_NOMINATION", "rewrite": "USE_REWRITE"}[args.toggle]
+FLAG = {"nomination": "USE_NOMINATION",
+        "rewrite": "USE_REWRITE", "retry": "USE_RETRY"}[args.toggle]
 graph.USE_NOMINATION = args.nominate
 
 rows = [json.loads(l) for l in Path(args.evalset).read_text(encoding="utf-8-sig").splitlines()

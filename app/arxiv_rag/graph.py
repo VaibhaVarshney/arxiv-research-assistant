@@ -7,6 +7,13 @@ The RAG pipeline as a LangGraph graph.
 Step 4c: "evidence" searches the full-text chunks of the papers retrieve picked, and
 hands the best passages to generate alongside each abstract (two-level retrieval).
 
+Phase 3, Step 4: with USE_RETRY, the graph has its first loop. If the answer ends with
+"MISSING: <query>" (the passages didn't state the detail asked for), refine searches the
+SAME papers' chunks again with that focused query, adds a few fresh passages, and generate
+runs once more. At most one retry:
+
+    retrieve -> evidence -> generate -> [MISSING?] -> refine -> generate -> check_citations
+
 Phase 3, Step 3: with USE_REWRITE, the LLM also writes a few paper-style phrasings of the
 question (in parallel with the searches below); each one searches the abstracts too, and
 the pooled candidates are reranked against the ORIGINAL question. See rewrite.py.
@@ -28,10 +35,11 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from .config import (CANDIDATES_K, LLM_MODEL_ID, MAX_SOURCES, MIN_NOMINATION, MIN_RELEVANCE,
-                     MIN_SIMILARITY, RERANK_CANDIDATES, USE_FULLTEXT, USE_HYBRID, USE_NOMINATION,
-                     USE_RERANK, USE_REWRITE, log)
+                     MIN_SIMILARITY, RERANK_CANDIDATES, MAX_RETRIES, RETRY_PASSAGES,
+                     RETRY_PER_PAPER, USE_FULLTEXT, USE_HYBRID, USE_NOMINATION, USE_RERANK,
+                     USE_RETRY, USE_REWRITE, log)
 from .embeddings import embed_query
-from .evidence import gather_evidence
+from .evidence import chunk_search, gather_evidence, passage_text, select_passages
 from .llm import generate_answer
 from .nominate import merge, nominate
 from .rerank import rerank
@@ -69,6 +77,11 @@ class RAGState(TypedDict, total=False):
     # Step 3: the LLM's alternative phrasings of the question ([] if off or failed)
     rewrites: list
     rewrite_tokens: dict
+    # Step 4: the detail the answer said was missing, how many retries ran, what they found
+    missing: str | None
+    retries: int
+    retry: dict
+    first_answer: str
 
 
 def _similarity(hit: dict) -> float | None:
@@ -208,15 +221,74 @@ def evidence(state: RAGState) -> RAGState:
     return {"passages": ev["passages"], "timings_ms": {**state["timings_ms"], **ev["timings_ms"]}}
 
 
+def _can_retry(state: RAGState) -> bool:
+    return USE_RETRY and USE_FULLTEXT and state.get("retries", 0) < MAX_RETRIES
+
+
 def generate(state: RAGState) -> RAGState:
     t0 = time.perf_counter()
+    retrying = state.get("retries", 0) > 0
     result = generate_answer(
-        state["question"], state["sources"], state.get("passages") or {})
-    return {
-        "answer": result["text"],
-        "usage": {k: result[k] for k in ("input_tokens", "output_tokens", "stop_reason")},
-        "timings_ms": {**state["timings_ms"], "generate": round((time.perf_counter() - t0) * 1000)},
-    }
+        state["question"], state["sources"], state.get("passages") or {},
+        ask_missing=_can_retry(state))
+    usage = {k: result[k]
+             for k in ("input_tokens", "output_tokens", "stop_reason")}
+    if retrying:        # the answer we return cost both calls
+        prev = state.get("usage") or {}
+        usage["input_tokens"] += prev.get("input_tokens", 0)
+        usage["output_tokens"] += prev.get("output_tokens", 0)
+    out = {"answer": result["text"], "missing": result["missing"], "usage": usage,
+           "timings_ms": {**state["timings_ms"],
+                          "generate_retry" if retrying else "generate": _ms(t0)}}
+    if result["missing"] and not retrying:
+        out["first_answer"] = result["text"]
+    return out
+
+
+def route_after_generate(state: RAGState) -> str:
+    return "refine" if state.get("missing") and _can_retry(state) else "check_citations"
+
+
+def refine(state: RAGState) -> RAGState:
+    """Step 4: search the SAME papers' chunks again, ranked against the missing detail alone.
+
+    Why it works: a question like "In the paper on overrefusal by small on-premises LLMs in
+    criminal legal contexts, which model judged refusals?" is mostly words that identify the
+    paper, so ranking passages against it favours the intro. The MISSING query is just the
+    detail ("LLM judge model used for refusal detection"), so the methods passage can win.
+    Never fatal: on any error the first answer stands.
+    """
+    t0 = time.perf_counter()
+    query, retries = state["missing"], state.get("retries", 0) + 1
+    passages = state.get("passages") or {}
+    try:
+        hits = chunk_search(query, [s["key"] for s in state["sources"]])
+        ranked = rerank(query, hits, len(hits),
+                        text_fn=passage_text) if hits else []
+    except Exception as e:
+        log("refine_failed", error=repr(e))
+        return {"retries": retries, "retry": {"query": query, "added": 0, "error": True},
+                "timings_ms": {**state["timings_ms"], "refine": _ms(t0)}}
+    shown = {(pid, p["chunk"]) for pid, ps in passages.items() for p in ps}
+    fresh = [h for h in ranked
+             if (h["metadata"]["arxiv_id"], int(h["metadata"].get("chunk", 0))) not in shown]
+    added = select_passages(
+        fresh, max_total=RETRY_PASSAGES, per_paper=RETRY_PER_PAPER)
+    merged = {pid: list(ps) for pid, ps in passages.items()}
+    for pid, ps in added.items():
+        merged[pid] = sorted(merged.get(pid, []) + ps,
+                             key=lambda x: x["chunk"])
+    n = sum(len(ps) for ps in added.values())
+    log("retry", query=query, added=n)
+    return {"passages": merged, "retries": retries,
+            "retry": {"query": query, "added": n,
+                      "chunks": {pid: [p["chunk"] for p in ps] for pid, ps in added.items()}},
+            "timings_ms": {**state["timings_ms"], "refine": _ms(t0)}}
+
+
+def route_after_refine(state: RAGState) -> str:
+    # nothing new to read means a second answer would just repeat the first
+    return "generate" if (state.get("retry") or {}).get("added") else "check_citations"
 
 
 def check_citations(state: RAGState) -> RAGState:
@@ -238,13 +310,17 @@ def build_graph():
     g.add_node("retrieve", retrieve)
     g.add_node("evidence", evidence)
     g.add_node("generate", generate)
+    g.add_node("refine", refine)
     g.add_node("check_citations", check_citations)
     g.add_node("no_evidence", no_evidence)
     g.add_edge(START, "retrieve")
     g.add_conditional_edges("retrieve", route_after_retrieve, [
                             "evidence", "no_evidence"])
     g.add_edge("evidence", "generate")
-    g.add_edge("generate", "check_citations")
+    g.add_conditional_edges("generate", route_after_generate, [
+                            "refine", "check_citations"])
+    g.add_conditional_edges("refine", route_after_refine, [
+                            "generate", "check_citations"])
     g.add_edge("check_citations", END)
     g.add_edge("no_evidence", END)
     return g.compile()
@@ -304,6 +380,8 @@ def run_query(question: str, category: str | None = None, since: int | None = No
         "nomination": {"enabled": USE_NOMINATION, "min_passage_relevance": MIN_NOMINATION,
                        "papers_via_passage": sum(1 for s in state.get("sources", [])
                                                  if not s.get("via_abstract", True))},
+        "retry": {"enabled": USE_RETRY, "ran": state.get("retries", 0) > 0,
+                  **({k: v for k, v in (state.get("retry") or {}).items() if k != "chunks"})},
         "rewrite": {"enabled": USE_REWRITE, "queries": state.get("rewrites", []),
                     "usage": state.get("rewrite_tokens"),
                     # sources that only a rewrite found (the original question's search missed them)
@@ -311,6 +389,8 @@ def run_query(question: str, category: str | None = None, since: int | None = No
                                               if s.get("rewrite_only"))},
     }
     if debug:
+        out["first_answer"] = state.get("first_answer")
+        out["retry_chunks"] = (state.get("retry") or {}).get("chunks")
         out["ranking"] = [{"id": c["key"],
                            "score": round(c.get("score", c.get("rerank_score", _similarity(c) or 0)), 3),
                            "abstract": c.get("abstract_score"), "passage": c.get("passage_score"),
