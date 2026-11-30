@@ -1,8 +1,10 @@
 """
 Where does the time go? Per-stage latency with passage nomination off vs on.
 
-    python scripts/time_stages.py evals/answers_v2.jsonl            # first 10 questions
+    python scripts/time_stages.py evals/answers_v2.jsonl            # nomination off vs on
     python scripts/time_stages.py evals/answers_v2.jsonl --n 20
+    python scripts/time_stages.py evals/answers_v2.jsonl --toggle rewrite --nominate
+        # Step 3: rewriting off vs on, with nomination on in both (the production pipeline)
 
 Each question runs twice, once per setting, in alternating order (off-on, then on-off, ...)
 so warm-up and network drift don't favour either side. The embedding cache is cleared
@@ -26,7 +28,13 @@ parser = argparse.ArgumentParser()
 parser.add_argument("evalset")
 parser.add_argument("--n", type=int, default=10)
 parser.add_argument("--snapshot", default="evals/snapshot_ids.txt")
+parser.add_argument("--toggle", choices=["nomination", "rewrite"], default="nomination",
+                    help="which feature to compare off vs on")
+parser.add_argument("--nominate", action="store_true",
+                    help="keep nomination on in both arms (use with --toggle rewrite)")
 args = parser.parse_args()
+FLAG = {"nomination": "USE_NOMINATION", "rewrite": "USE_REWRITE"}[args.toggle]
+graph.USE_NOMINATION = args.nominate
 
 rows = [json.loads(l) for l in Path(args.evalset).read_text(encoding="utf-8-sig").splitlines()
         if l.strip()][:args.n]
@@ -36,22 +44,25 @@ if args.snapshot and Path(args.snapshot).exists():
 stages = {False: defaultdict(list), True: defaultdict(list)}
 for i, r in enumerate(rows):
     for flag in ((False, True) if i % 2 == 0 else (True, False)):
-        graph.USE_NOMINATION = flag
+        setattr(graph, FLAG, flag)
         getattr(embed_query, "cache_clear", lambda: None)()
         res = run_query(r["question"])
         for k, v in res["timings_ms"].items():
             stages[flag][k].append(v)
-        stages[flag]["input_tokens"].append(res["usage"].get("input_tokens", 0))
+        stages[flag]["input_tokens"].append(
+            res["usage"].get("input_tokens", 0))
         stages[flag]["sources"].append(len(res["sources"]))
     print(f"\r  {i + 1}/{len(rows)}", end="", flush=True)
 print()
 
 keys = sorted(set(stages[False]) | set(stages[True]),
               key=lambda k: (k in ("total", "input_tokens", "sources"), k))
-print(f"\n{'stage (median)':<16} {'off':>8} {'on':>8} {'diff':>8}")
+print(f"\n{args.toggle} off vs on" +
+      ("  (nomination on in both)" if args.nominate else ""))
+print(f"{'stage (median)':<16} {'off':>8} {'on':>8} {'diff':>8}")
 for k in keys:
     off = statistics.median(stages[False][k]) if stages[False][k] else None
     on = statistics.median(stages[True][k]) if stages[True][k] else None
     diff = f"{on - off:+8.0f}" if off is not None and on is not None else f"{'':>8}"
-    fmt = lambda v: f"{v:8.0f}" if v is not None else f"{'-':>8}"
+    def fmt(v): return f"{v:8.0f}" if v is not None else f"{'-':>8}"
     print(f"{k:<16} {fmt(off)} {fmt(on)} {diff}")
