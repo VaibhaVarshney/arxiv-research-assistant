@@ -90,6 +90,16 @@ MAX_RETRIES = 1
 RETRY_PASSAGES = int(os.getenv("RETRY_PASSAGES", "4"))
 RETRY_PER_PAPER = 2
 
+# Question decomposition (Phase 3, Step 5): if a question asks about several different papers
+# (a comparison), retrieve for each sub-question separately. See decompose.py.
+USE_DECOMPOSE = os.getenv("USE_DECOMPOSE", "false").lower(
+) == "true"   # off until the evals say so
+DECOMPOSE_MAX_SUBS = 3
+# sources for a split question, taken in turns per sub-question
+DECOMPOSE_MAX_SOURCES = 6
+DECOMPOSE_PASSAGES_PER_SUB = 6       # passages ranked against each sub-question
+DECOMPOSE_MODEL_ID = os.getenv("DECOMPOSE_MODEL_ID", LLM_MODEL_ID)
+
 # Hybrid search (Phase 2, Step 3)
 USE_HYBRID = os.getenv("USE_HYBRID", "false").lower(
 ) == "true"   # off by default: see Step 3 eval

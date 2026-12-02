@@ -7,6 +7,11 @@ The RAG pipeline as a LangGraph graph.
 Step 4c: "evidence" searches the full-text chunks of the papers retrieve picked, and
 hands the best passages to generate alongside each abstract (two-level retrieval).
 
+Phase 3, Step 5: with USE_DECOMPOSE, an LLM call (in parallel with retrieval) decides whether
+the question is several questions about different papers. If so, each sub-question gets its
+own retrieval and its own passage ranking, and the original question is answered once with
+everything found. See decompose.py.
+
 Phase 3, Step 4: with USE_RETRY, the graph has its first loop. If the answer ends with
 "MISSING: <query>" (the passages didn't state the detail asked for), refine searches the
 SAME papers' chunks again with that focused query, adds a few fresh passages, and generate
@@ -34,11 +39,13 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .config import (CANDIDATES_K, LLM_MODEL_ID, MAX_SOURCES, MIN_NOMINATION, MIN_RELEVANCE,
+from .config import (CANDIDATES_K, DECOMPOSE_MAX_SOURCES, DECOMPOSE_PASSAGES_PER_SUB,
+                     USE_DECOMPOSE, LLM_MODEL_ID, MAX_SOURCES, MIN_NOMINATION, MIN_RELEVANCE,
                      MIN_SIMILARITY, RERANK_CANDIDATES, MAX_RETRIES, RETRY_PASSAGES,
                      RETRY_PER_PAPER, USE_FULLTEXT, USE_HYBRID, USE_NOMINATION, USE_RERANK,
                      USE_RETRY, USE_REWRITE, log)
 from .embeddings import embed_query
+from .decompose import decompose, take_in_turns
 from .evidence import chunk_search, gather_evidence, passage_text, select_passages
 from .llm import generate_answer
 from .nominate import merge, nominate
@@ -82,6 +89,10 @@ class RAGState(TypedDict, total=False):
     retries: int
     retry: dict
     first_answer: str
+    # Step 5: sub-questions ([] = not split), and which sub-question found each source
+    subquestions: list
+    sub_owner: dict
+    decompose_tokens: dict
 
 
 def _similarity(hit: dict) -> float | None:
@@ -157,35 +168,99 @@ def _passage_level(q, cat, since) -> dict:
     return {"nominated": nominated, "timings_ms": {"nominate": _ms(t0)}}
 
 
+def _decompose(q) -> dict:
+    """Step 5: SINGLE or sub-questions. Never fatal: an error means SINGLE."""
+    t0 = time.perf_counter()
+    try:
+        out = decompose(q)
+    except Exception as e:
+        log("decompose_failed", error=repr(e))
+        out = {"subquestions": [], "input_tokens": 0, "output_tokens": 0}
+    return {**out, "ms": _ms(t0)}
+
+
+def _papers_for(q, cat, since) -> dict | None:
+    """Step 5: the full paper-level retrieval (abstract level + passage level + merge) for one
+    sub-question. None if its reranker failed."""
+    embed_query(q)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(_abstract_level, q, cat, since)
+        fut_p = pool.submit(_passage_level, q, cat,
+                            since) if USE_NOMINATION else None
+        level1 = fut_a.result()
+        level_p = fut_p.result() if fut_p else {"nominated": {}}
+    if level1["ranked"] is None:
+        return None
+    _, sources = merge(level1["ranked"], level_p["nominated"])
+    return {"sources": sources, "nominated": level_p["nominated"]}
+
+
+def _split_retrieval(subs, cat, since) -> dict | None:
+    """Step 5: retrieve for every sub-question in parallel, then take sources in turns so each
+    sub-question's best paper gets in. None if nothing came back (caller keeps the original)."""
+    with ThreadPoolExecutor(max_workers=len(subs)) as pool:
+        results = list(pool.map(lambda sq: _papers_for(sq, cat, since), subs))
+    rankings = [r["sources"] if r else [] for r in results]
+    sources, owner = take_in_turns(rankings, DECOMPOSE_MAX_SOURCES)
+    if not sources:
+        return None
+    nominated = {}
+    for r in results:
+        for pid, hits in (r["nominated"] if r else {}).items():
+            if pid in owner:
+                nominated.setdefault(pid, []).extend(hits)
+    return {"sources": sources, "owner": owner, "nominated": nominated}
+
+
 def retrieve(state: RAGState) -> RAGState:
     t0 = time.perf_counter()
     q, cat, since = state["question"], state.get(
         "category"), state.get("since")
     if USE_RERANK:
         no_passages = {"nominated": {}, "timings_ms": {}}
-        if USE_NOMINATION or USE_REWRITE:
+        if USE_NOMINATION or USE_REWRITE or USE_DECOMPOSE:
             # embed once here; every search of q below hits the cache
             embed_query(q)
-            # Everything that doesn't depend on something else starts at once: the rewrite
-            # LLM call, the abstract level and the passage level.
-            with ThreadPoolExecutor(max_workers=3) as pool:
+            # Everything that doesn't depend on something else starts at once: the decompose
+            # and rewrite LLM calls, the abstract level and the passage level.
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                fut_d = pool.submit(_decompose, q) if USE_DECOMPOSE else None
                 fut_r = pool.submit(_rewrite, q) if USE_REWRITE else None
                 fut_a = pool.submit(_abstract_level, q, cat, since, fut_r)
                 fut_p = pool.submit(_passage_level, q, cat,
                                     since) if USE_NOMINATION else None
                 level1 = fut_a.result()
                 level_p = fut_p.result() if fut_p else no_passages
+                dec = fut_d.result() if fut_d else None
         else:
+            dec = None
             level1, level_p = _abstract_level(q, cat, since), no_passages
         timings = {**level1["timings_ms"], **level_p["timings_ms"]}
         rw = level1.get("rewrites")
         if rw:
             timings["rewrite"] = rw["ms"]
+        if dec:
+            timings["decompose"] = dec["ms"]
         if level1["ranked"] is not None:
             ordered, sources = merge(level1["ranked"], level_p["nominated"])
+            nominated = level_p["nominated"]
+            split = {}
+            subs = dec["subquestions"] if dec else []
+            if subs:
+                t1 = time.perf_counter()
+                sr = _split_retrieval(subs, cat, since)
+                timings["split_retrieve"] = _ms(t1)
+                if sr:
+                    sources, nominated = sr["sources"], sr["nominated"]
+                    picked = {s["key"] for s in sources}
+                    ordered = sources + \
+                        [c for c in ordered if c["key"] not in picked]
+                    split = {"subquestions": subs, "sub_owner": sr["owner"]}
             keep = {s["key"] for s in sources}
-            return {"candidates": ordered, "sources": sources, "reranked": True,
-                    "nominated": {pid: hits for pid, hits in level_p["nominated"].items() if pid in keep},
+            return {"candidates": ordered, "sources": sources, "reranked": True, **split,
+                    "decompose_tokens": {"input_tokens": dec["input_tokens"],
+                                         "output_tokens": dec["output_tokens"]} if dec else None,
+                    "nominated": {pid: hits for pid, hits in nominated.items() if pid in keep},
                     "rewrites": rw["queries"] if rw else [],
                     "rewrite_tokens": {"input_tokens": rw["input_tokens"],
                                        "output_tokens": rw["output_tokens"]} if rw else None,
@@ -213,12 +288,38 @@ def evidence(state: RAGState) -> RAGState:
     # got the paper in is always considered for the LLM.
     extra = [h for hits in (state.get("nominated") or {}).values()
              for h in hits]
+    subs, owner = state.get("subquestions") or [], state.get("sub_owner") or {}
     try:
-        ev = gather_evidence(state["question"], state["sources"], extra)
+        if subs and owner:
+            ev = _split_evidence(
+                subs, owner, state["sources"], state.get("nominated") or {})
+        else:
+            ev = gather_evidence(state["question"], state["sources"], extra)
     except Exception as e:
         log("evidence_failed", error=repr(e))
         return {"passages": {}}
     return {"passages": ev["passages"], "timings_ms": {**state["timings_ms"], **ev["timings_ms"]}}
+
+
+def _split_evidence(subs, owner, sources, nominated) -> dict:
+    """Step 5: each sub-question ranks the passages of the papers IT found, in parallel."""
+    t0 = time.perf_counter()
+    groups = [[s for s in sources if owner.get(
+        s["key"]) == j] for j in range(len(subs))]
+
+    def one(j):
+        if not groups[j]:
+            return {"passages": {}, "timings_ms": {}}
+        extra = [h for s in groups[j] for h in nominated.get(s["key"], [])]
+        return gather_evidence(subs[j], groups[j], extra, max_total=DECOMPOSE_PASSAGES_PER_SUB)
+
+    with ThreadPoolExecutor(max_workers=len(subs)) as pool:
+        results = list(pool.map(one, range(len(subs))))
+    passages = {}
+    for r in results:
+        for pid, ps in r["passages"].items():
+            passages.setdefault(pid, []).extend(ps)
+    return {"passages": passages, "timings_ms": {"split_evidence": _ms(t0)}}
 
 
 def _can_retry(state: RAGState) -> bool:
@@ -380,6 +481,8 @@ def run_query(question: str, category: str | None = None, since: int | None = No
         "nomination": {"enabled": USE_NOMINATION, "min_passage_relevance": MIN_NOMINATION,
                        "papers_via_passage": sum(1 for s in state.get("sources", [])
                                                  if not s.get("via_abstract", True))},
+        "decompose": {"enabled": USE_DECOMPOSE, "subquestions": state.get("subquestions") or [],
+                      "usage": state.get("decompose_tokens")},
         "retry": {"enabled": USE_RETRY, "ran": state.get("retries", 0) > 0,
                   **({k: v for k, v in (state.get("retry") or {}).items() if k != "chunks"})},
         "rewrite": {"enabled": USE_REWRITE, "queries": state.get("rewrites", []),

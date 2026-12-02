@@ -111,7 +111,8 @@ def select_passages(ranked: list[dict], max_total: int = MAX_PASSAGES,
     return picked
 
 
-def gather_evidence(question: str, sources: list[dict], extra: list[dict] | None = None) -> dict:
+def gather_evidence(question: str, sources: list[dict], extra: list[dict] | None = None,
+                    max_total: int = MAX_PASSAGES) -> dict:
     """Returns {"passages": {arxiv_id: [...]}, "timings_ms": {...}, "chunk_hits": n}.
 
     extra: chunk hits already found for these papers (Phase 3 nomination). Merged in by key,
@@ -131,6 +132,6 @@ def gather_evidence(question: str, sources: list[dict], extra: list[dict] | None
         # fall back to vector order
         log("passage_rerank_failed", error=repr(e))
         ranked = sorted(hits, key=lambda h: h["distance"])
-    return {"passages": select_passages(ranked), "chunk_hits": len(hits),
+    return {"passages": select_passages(ranked, max_total=max_total), "chunk_hits": len(hits),
             "timings_ms": {"chunks": t_search,
                            "chunk_rerank": round((time.perf_counter() - t0) * 1000) - t_search}}

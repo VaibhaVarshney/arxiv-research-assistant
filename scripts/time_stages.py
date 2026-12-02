@@ -9,6 +9,8 @@ Where does the time go? Per-stage latency with passage nomination off vs on.
         # Step 4: retry off vs on. Use all 38: only questions that trigger a retry pay for it
     python scripts/time_stages.py evals/answers_v2.jsonl --n 20 --toggle perpaper --nominate
         # Step 4b: one shared chunk search vs one search per source paper
+    python scripts/time_stages.py evals/answers_v2.jsonl --toggle decompose --nominate --per-paper
+        # Step 5: cost of the split check on single questions (production settings in both arms)
 
 Each question runs twice, once per setting, in alternating order (off-on, then on-off, ...)
 so warm-up and network drift don't favour either side. The embedding cache is cleared
@@ -33,17 +35,21 @@ parser = argparse.ArgumentParser()
 parser.add_argument("evalset")
 parser.add_argument("--n", type=int, default=10)
 parser.add_argument("--snapshot", default="evals/snapshot_ids.txt")
-parser.add_argument("--toggle", choices=["nomination", "rewrite", "retry", "perpaper"],
+parser.add_argument("--toggle", choices=["nomination", "rewrite", "retry", "perpaper", "decompose"],
                     default="nomination",
                     help="which feature to compare off vs on")
 parser.add_argument("--nominate", action="store_true",
                     help="keep nomination on in both arms (use with --toggle rewrite)")
+parser.add_argument("--per-paper", action="store_true",
+                    help="keep per-paper chunk search on in both arms (production settings)")
 args = parser.parse_args()
 # (module that reads the flag, flag name)
 FLAG = {"nomination": (graph, "USE_NOMINATION"), "rewrite": (graph, "USE_REWRITE"),
         "retry": (graph, "USE_RETRY"),
-        "perpaper": (evidence, "USE_PER_PAPER_CHUNKS")}[args.toggle]
+        "perpaper": (evidence, "USE_PER_PAPER_CHUNKS"),
+        "decompose": (graph, "USE_DECOMPOSE")}[args.toggle]
 graph.USE_NOMINATION = args.nominate
+evidence.USE_PER_PAPER_CHUNKS = args.per_paper
 
 rows = [json.loads(l) for l in Path(args.evalset).read_text(encoding="utf-8-sig").splitlines()
         if l.strip()][:args.n]

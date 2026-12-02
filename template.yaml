@@ -177,6 +177,10 @@ Resources:
           # so similar papers can't crowd each other out. Answer eval 90% -> 91%, b02 fixed,
           # chunks stage +2 ms. Kill switch: "false" and redeploy.
           USE_PER_PAPER_CHUNKS: "true"
+          # Phase 3 Step 5: split questions about several different papers (comparisons) into
+          # sub-questions, each retrieved separately (see decompose.py). Comparisons 75% -> 83%,
+          # 0 false splits on single-fact questions, +102 ms. Kill switch: "false" and redeploy.
+          USE_DECOMPOSE: "true"
           MIN_RELEVANCE: !Ref MinRelevance
       Events:
         Ask:
