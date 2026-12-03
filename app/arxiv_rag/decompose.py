@@ -29,6 +29,7 @@ Measured (2026-11-30, same-day runs): comparisons 6/8 -> 83%, 0 false splits on 
 single-fact questions, +102 ms. A stricter prompt ("two names always split", a worked example)
 was tried 2026-12-02 and rejected: it split one-paper questions (b08, b30) into broken
 sub-questions. Known limit: "which X..., and which Y...?" about two works can stay SINGLE (c04).
+Parser fix (2026-12-02): a leading statement line is dropped when the other lines are questions.
 
 Cost: one small LLM call on every query, started in parallel with normal retrieval, so a
 question that stays SINGLE waits only for whatever part of that call outlasts retrieval.
@@ -69,8 +70,12 @@ def parse_subquestions(text: str, question: str, n: int = DECOMPOSE_MAX_SUBS) ->
             continue
         seen.add(q.lower())
         out.append(q)
-        if len(out) == n:
-            break
+    # The model sometimes opens with a statement ("X and Y differ in how they evaluate agents.")
+    # before the real sub-questions. Kept, it took a sub-question slot and a third of the
+    # sources (seen in production 2026-12-02). If any line is a question, keep only questions.
+    if any(q.endswith("?") for q in out):
+        out = [q for q in out if q.endswith("?")]
+    out = out[:n]
     return out if len(out) >= 2 else []
 
 
