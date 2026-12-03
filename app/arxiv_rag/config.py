@@ -67,6 +67,11 @@ NOMINATION_CHUNKS = int(os.getenv("NOMINATION_CHUNKS", "25"))
 MIN_NOMINATION = float(os.getenv("MIN_NOMINATION", "0.25"))
 # at most this many of the MAX_SOURCES papers may enter through a passage alone
 MAX_NOMINATED = int(os.getenv("MAX_NOMINATED", "2"))
+# ...unless abstract-qualified papers leave seats empty: then passage-only papers may fill
+# them (they still need MIN_NOMINATION). Found 2026-12-02 in production: no abstract
+# qualified, 3 of 5 seats sat empty, and the cap of 2 turned away StateTrack-Bench while two
+# newer papers took both seats. Off until measured.
+NOMINATION_FILL = os.getenv("NOMINATION_FILL", "false").lower() == "true"
 
 # Query rewriting (Phase 3, Step 3): the LLM writes a few paper-style phrasings of the
 # question, each one searches the abstracts too, and the pool is reranked against the

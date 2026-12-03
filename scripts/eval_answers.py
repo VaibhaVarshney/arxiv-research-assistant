@@ -50,6 +50,7 @@ from pathlib import Path
 
 import arxiv_rag.evidence as evidence
 import arxiv_rag.graph as graph
+import arxiv_rag.nominate as nominate
 from arxiv_rag.config import (CHUNKS_PER_SOURCE, LLM_MODEL_ID, MAX_SOURCES, MIN_RELEVANCE,
                               NOMINATION_CHUNKS, REWRITE_K, REWRITE_N)
 from arxiv_rag.graph import run_query
@@ -202,7 +203,8 @@ print(f"{len(rows)} questions x {len(modes)} mode(s) x {args.repeat} repeat(s) =
       f"rewrite={'on' if graph.USE_REWRITE else 'off'}  "
       f"retry={'on' if graph.USE_RETRY else 'off'}  "
       f"per-paper={'on' if evidence.USE_PER_PAPER_CHUNKS else 'off'}  "
-      f"decompose={'on' if graph.USE_DECOMPOSE else 'off'}")
+      f"decompose={'on' if graph.USE_DECOMPOSE else 'off'}  "
+      f"fill={'on' if nominate.NOMINATION_FILL else 'off'}")
 
 # runs[mode][repeat] = [diagnosis per row]
 runs = {m: [] for m in modes}
@@ -324,7 +326,7 @@ out_file.write_text(json.dumps({
               "USE_REWRITE": graph.USE_REWRITE, "REWRITE_N": REWRITE_N, "REWRITE_K": REWRITE_K,
               "USE_RETRY": graph.USE_RETRY, "RETRY_PASSAGES": graph.RETRY_PASSAGES,
               "USE_PER_PAPER_CHUNKS": evidence.USE_PER_PAPER_CHUNKS,
-              "USE_DECOMPOSE": graph.USE_DECOMPOSE},
+              "USE_DECOMPOSE": graph.USE_DECOMPOSE, "NOMINATION_FILL": nominate.NOMINATION_FILL},
     "repeat": args.repeat, "summary": summary,
     "runs": {m: [[{k: v for k, v in d.items()} for d in run] for run in runs[m]] for m in modes},
 }, indent=2), encoding="utf-8")

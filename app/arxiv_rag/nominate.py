@@ -25,6 +25,9 @@ Guard rails:
     - MAX_NOMINATED: at most 2 of the 5 sources may get in through a passage alone. Broad
       questions ("what are recent approaches to X?") are better served by abstracts, and
       this caps how many abstract-qualified papers nomination can push out.
+      With NOMINATION_FILL, seats that abstract-qualified papers leave EMPTY don't count
+      against the cap (they protect nobody): 5 abstract papers -> still max 2 passage-only,
+      0 abstract papers -> up to 5.
     - MIN_NOMINATION is calibrated separately from MIN_RELEVANCE (eval_retrieval.py
       --mode passages), because a passage is short and specific: Cohere scores it on a
       different curve than an abstract.
@@ -34,7 +37,7 @@ Guard rails:
       carries on with abstracts only.
 """
 from .config import (CHUNK_INDEX_NAME, INDEX_NAME, MAX_NOMINATED, MAX_SOURCES, MIN_NOMINATION,
-                     MIN_RELEVANCE, NOMINATION_CHUNKS, VECTOR_BUCKET, s3vectors)
+                     MIN_RELEVANCE, NOMINATION_CHUNKS, NOMINATION_FILL, VECTOR_BUCKET, s3vectors)
 from .embeddings import embed_query
 from .evidence import passage_text
 from .rerank import rerank
@@ -47,7 +50,8 @@ def global_chunk_search(question: str, k: int = NOMINATION_CHUNKS, category: str
     params = {"vectorBucketName": VECTOR_BUCKET, "indexName": CHUNK_INDEX_NAME,
               "queryVector": {"float32": list(embed_query(question))}, "topK": k,
               "returnDistance": True, "returnMetadata": True}
-    flt = build_filter(category, since)     # chunks carry primary_category + published_date too
+    # chunks carry primary_category + published_date too
+    flt = build_filter(category, since)
     if flt:
         params["filter"] = flt
     return s3vectors.query_vectors(**params)["vectors"]
@@ -83,7 +87,8 @@ def fetch_papers(ids: list[str]) -> dict[str, dict]:
 
 def merge(abstract_ranked: list[dict], nominated: dict[str, list[dict]], fetch=fetch_papers,
           max_sources: int = MAX_SOURCES, min_relevance: float = MIN_RELEVANCE,
-          min_nomination: float = MIN_NOMINATION, max_nominated: int = MAX_NOMINATED):
+          min_nomination: float = MIN_NOMINATION, max_nominated: int = MAX_NOMINATED,
+          fill: bool | None = None):
     """Combine both signals. Returns (ordered, sources).
 
     ordered: every paper either search saw, sources first, then the rest by score.
@@ -93,9 +98,11 @@ def merge(abstract_ranked: list[dict], nominated: dict[str, list[dict]], fetch=f
     """
     entries: dict[str, dict] = {}
     for h in abstract_ranked:
-        entries[h["key"]] = {**h, "abstract_score": h.get("rerank_score"), "passage_score": None}
+        entries[h["key"]] = {
+            **h, "abstract_score": h.get("rerank_score"), "passage_score": None}
     for pid, hits in nominated.items():
-        e = entries.setdefault(pid, {"key": pid, "metadata": None, "abstract_score": None})
+        e = entries.setdefault(
+            pid, {"key": pid, "metadata": None, "abstract_score": None})
         e["passage_score"] = hits[0]["rerank_score"]
     for e in entries.values():
         a, p = e["abstract_score"] or 0.0, e["passage_score"] or 0.0
@@ -104,13 +111,19 @@ def merge(abstract_ranked: list[dict], nominated: dict[str, list[dict]], fetch=f
         e["via_passage"] = p >= min_nomination
 
     ranked = sorted(entries.values(), key=lambda e: -e["score"])
+    # The cap protects abstract-qualified papers from being pushed out. Seats they leave empty
+    # protect nobody, so with fill on, passage-only papers may take those too.
+    fill = NOMINATION_FILL if fill is None else fill
+    n_abstract = sum(1 for e in ranked if e["via_abstract"])
+    cap = max(max_nominated, max_sources -
+              n_abstract) if fill else max_nominated
     sources, used = [], 0
     for e in ranked:
         if len(sources) >= max_sources:
             break
         if e["via_abstract"]:
             sources.append(e)
-        elif e["via_passage"] and used < max_nominated:
+        elif e["via_passage"] and used < cap:
             sources.append(e)
             used += 1
     picked = {e["key"] for e in sources}
