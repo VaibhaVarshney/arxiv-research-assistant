@@ -8,7 +8,7 @@ Ask something like *"What's new in RAG evaluation?"* or *"What retention did Gem
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB) ![AWS Lambda](https://img.shields.io/badge/AWS-Lambda-FF9900) ![Bedrock](https://img.shields.io/badge/Amazon-Bedrock-232F3E) ![LangGraph](https://img.shields.io/badge/LangGraph-1.x-1C3C3C) ![IaC](https://img.shields.io/badge/IaC-AWS%20SAM-232F3E)
 
-> **Status:** Phase 3 in progress. Passage nomination and per-paper evidence search are live (answer accuracy ~73% → 91%). Query rewriting and an evidence-retry loop were built, measured, and left switched off. See the [roadmap](#roadmap).
+> **Status:** Phase 3 complete. Passage nomination, per-paper evidence search and question decomposition are live (detail answers ~73% → 91%, comparisons 75% → 83%). Query rewriting and an evidence-retry loop were built, measured, and left switched off. See the [roadmap](#roadmap).
 
 ---
 
@@ -18,7 +18,8 @@ Ask something like *"What's new in RAG evaluation?"* or *"What retention did Gem
 - **Reads the whole paper.** arXiv's HTML versions are parsed into sections and chunked along section boundaries, so answers can quote numbers from result tables, not just the abstract.
 - **Two-stage ranking.** Vector search casts a wide net of 50 papers, then a cross-encoder reranker (Cohere Rerank 3.5) picks the ones that actually answer the question.
 - **Finds details buried in the body.** If a question asks about something only a paper's methods section mentions, a strong passage can pull that paper in even when its abstract doesn't match.
-- **Measured, not guessed.** Two labelled eval sets (45 retrieval questions, 38 answer questions over 6 papers) drove every change, with the ship rule written down before each run. Three features were built, measured, and deliberately left switched off because they didn't earn their cost.
+- **Answers comparisons.** A question about two papers is split into one sub-question per paper, each retrieved on its own, then answered once with everything found.
+- **Measured, not guessed.** Three labelled eval sets (45 retrieval questions, 38 answer questions over 6 papers, 8 two-paper comparisons) drove every change, with the ship rule written down before each run. Three features were built, measured, and deliberately left switched off because they didn't earn their cost.
 - **Says "I don't know."** A calibrated relevance threshold stops weak matches from reaching the LLM. If nothing passes, the model is never called.
 - **Grounded answers.** The model may only use retrieved abstracts and passages, must cite paper IDs, and every citation is checked in code.
 - **Cheap to run.** Full text for ~4,000 papers cost **under $1** to embed. A normal night costs a few cents.
@@ -78,14 +79,14 @@ flowchart TD
 
 | Node | What it does |
 |---|---|
-| `retrieve` | Two searches side by side. **Abstract level:** the 50 nearest abstracts, reranked. **Passage level:** the 25 nearest full-text chunks from *any* paper, reranked. A paper becomes a source if its abstract scores at least 0.15 **or** its best passage scores at least 0.25. Up to 5 sources, at most 2 of them on a passage alone |
-| `evidence` | Searches the full-text chunks of **each source separately**, reranks the passages, and keeps the best 8 (at most 3 per paper) |
+| `retrieve` | Two searches side by side. **Abstract level:** the 50 nearest abstracts, reranked. **Passage level:** the 25 nearest full-text chunks from *any* paper, reranked. A paper becomes a source if its abstract scores at least 0.15 **or** its best passage scores at least 0.25. Up to 5 sources; at most 2 on a passage alone, unless abstracts leave seats empty. In parallel, an LLM call checks whether the question is about several different papers; if so, each sub-question runs this whole step separately and sources are taken from each in turn (up to 6) |
+| `evidence` | Searches the full-text chunks of **each source separately**, reranks the passages, and keeps the best 8 (at most 3 per paper). For a split question, passages are ranked against the sub-question that found each paper (6 per sub-question) |
 | `generate` | Sends each abstract plus its passages, labelled by section, to the LLM with strict grounding and citation rules |
 | `refine` | *(Built, switched off.)* If the answer reports a missing detail, searches the same papers once more with a focused query and answers again. At most one retry |
 | `check_citations` | Flags any cited paper ID that wasn't among the retrieved papers |
 | `no_evidence` | Returns an honest "couldn't find enough" message without calling the LLM |
 
-Every stage degrades instead of failing. If the reranker is down, retrieval falls back to cosine similarity. If the passage-level search fails, retrieval uses abstracts only. If the chunk index is unavailable, answers use abstracts only.
+Every stage degrades instead of failing. If the decomposition call fails, the question is treated as a single question. If the reranker is down, retrieval falls back to cosine similarity. If the passage-level search fails, retrieval uses abstracts only. If the chunk index is unavailable, answers use abstracts only.
 
 ---
 
@@ -152,7 +153,7 @@ The two full-text misses happened at the **paper** level. Their details (which m
 
 ## Phase 3: agentic retrieval, one measured step at a time
 
-Phase 2 left two known gaps: a paper whose abstract misses the point never reaches the top 5, and questions worded differently from the paper rank it low. Phase 3 tried five changes against them. Each one shipped behind a flag, with a ship rule written down before the eval ran.
+Phase 2 left two known gaps: a paper whose abstract misses the point never reaches the top 5, and questions worded differently from the paper rank it low. Phase 3 tried five changes against them, then one comparison feature, then fixed a bug the frozen eval had hidden. Each one shipped behind a flag, with a ship rule written down before the eval ran.
 
 | Step | Change | Result | Decision |
 |---|---|---|---|
@@ -161,6 +162,8 @@ Phase 2 left two known gaps: a paper whose abstract misses the point never reach
 | 3 | Query rewriting (multi-query) | Identical on every retrieval metric; 90% vs 90% | Off |
 | 4 | Evidence retry loop | 0 of 3 target misses fixed | Off |
 | 4b | **Per-paper evidence search** | **90% → 91%**, one more question fixed, +75 ms | **Shipped** |
+| 5 | **Question decomposition** | Comparisons **75% → 83%**, 0 false splits on 38 single-paper questions, +102 ms | **Shipped** |
+| fix | **Nomination fill** (found in production) | Live index **87% → 89%**, the production bug's question 0/3 → 3/3 | **Shipped** |
 
 *Answer accuracy is the share of 38 detail questions answered correctly, averaged over 3 runs each. Comparisons are always same-day runs, because the score moves by about ±2 questions between days.*
 
@@ -184,7 +187,7 @@ The fix adds a second door into the sources. Alongside the abstract search, a se
 
 - **Paper misses went from 6 per run to 0,** and answer accuracy from ~73% to 90%.
 - **The passage threshold (0.25) was calibrated, not guessed.** Off-topic questions top out at a passage score of 0.098; real questions start at 0.15.
-- **At most 2 of the 5 sources can enter on a passage alone,** so broad questions, which abstracts serve better, aren't swamped.
+- **At most 2 of the 5 sources can push out abstract-qualified papers,** so broad questions, which abstracts serve better, aren't swamped. (The first version capped passage-only papers at 2 even when no abstract qualified. That was a bug; see [below](#a-bug-the-frozen-eval-hid).)
 - **Cost:** the two searches run in parallel. Reranking 25 nominating chunks instead of 50 halves the text the reranker reads at the same accuracy, so the passage level now finishes alongside the abstract level. In an interleaved off/on test, nomination added ~0.2 s to retrieval.
 - **The trade-off, measured:** specific-question recall@5 rose from 0.90 to 0.95, while broad-question recall@5 fell from 0.50 to 0.46. Nomination also moved the vocabulary-mismatch example ("early-exit predictors" vs the paper's "halting heads") from rank 8 into the top 3, because the paper's *body* used the user's words.
 
@@ -214,6 +217,30 @@ The third row pointed to a structural fix. The evidence step ran **one** vector 
 
 The FP4 question went from 0/3 to 3/3, and accuracy from 90% to 91%, for ~75 ms on Lambda. One question went the other way: better coverage let a plausible but wrong table outrank the right passage for one of a paper's 3 slots. That's a ranking weakness the old pool happened to hide, so it's recorded as a limitation rather than tuned away.
 
+### Question decomposition: shipped
+
+Every earlier step was measured on single-paper questions. A new 8-question comparison eval (4 pairs of papers, each question needing a fact from both) scored **6/8**. The two misses showed the same problem: retrieval scores everything against the *whole* sentence, so each half of a comparison is diluted by the other. In one, the right paper was found but cut; in the other, a paper's best passage lost to weaker ones when ranked against a question about two methods at once.
+
+The fix: a small LLM call, started in parallel with normal retrieval, answers `SINGLE` or writes 2 to 3 self-contained sub-questions. Each sub-question runs the whole retrieval step on its own, so each half competes only with itself. Sources are taken in turns from each sub-question's ranking, passages are ranked against the sub-question that found their paper, and the LLM answers the **original** question once.
+
+- **Comparisons went from 75% to 83%** in same-day runs, and the 38 single-paper questions were split **0 times**.
+- **Cost: +102 ms** at the median, because the call runs alongside retrieval. A question that stays single waits only for whatever part of the call outlasts retrieval.
+- **Several asks about one paper stay single.** "Which model, and with what score?" would only get slower if split.
+- **A stricter prompt was tried and rejected.** Telling the model that two names always mean a split, with a worked example, broke single-paper questions into sub-questions like "What does it measure?", where *it* refers to nothing.
+- **Production showed one parser bug.** The model sometimes opened with a statement ("X and Y differ in how they evaluate agents.") before the real sub-questions, and the parser kept it as a third sub-question, costing a third of the sources. When any line is a question, only questions are kept now.
+
+### A bug the frozen eval hid
+
+After Step 5 shipped, the smoke-test question *"Which model did the StateTrack-Bench authors use as their primary automated judge?"* got a confident, wrong answer in production. It came from two November papers that had nominated themselves through their passages (0.36 and 0.34). StateTrack's own passage scored 0.29, above the 0.25 bar, and was turned away.
+
+The cause was the cap from Step 2: at most 2 papers may enter on a passage alone. The cap exists to protect abstract-qualified papers from being pushed out. Here no abstract qualified, so 3 of the 5 seats were empty and the cap protected nobody. The eval couldn't see it because it runs on a frozen October snapshot, where StateTrack had no newer neighbours competing for those 2 seats.
+
+The fix (**nomination fill**): passage-only papers may also take seats that abstracts leave empty. With 5 abstract-qualified papers, at most 2 can still be displaced, exactly as before. The off-topic guard is unchanged, since every passage-only paper still needs a passage score of 0.25 and off-topic questions top out under 0.1.
+
+- **First run against the live index:** 87% without fill, **89% with it**. The production bug's twin in the eval went from 0/3 to 3/3, and paper misses from 1 per run to 0.
+- **Retrieval eval identical to three decimals,** off-topic scores included. On the snapshot, abstracts always fill the seats, so fill never fires there.
+- **The live index scored a little below the snapshot's ~90%.** New papers do erode answers, and a frozen eval alone won't show it, so both now get measured.
+
 ### A production bug no eval could catch
 
 Nomination worked on my laptop and silently did nothing in production. The logs showed why: S3 Vectors requires `s3vectors:GetVectors`, not just `QueryVectors`, for any search that returns metadata. The Lambda role had it for the abstract index but not the chunk index, so nomination failed and fell back to abstracts, exactly as designed, and invisibly. Every eval had run under my developer credentials. One line in `template.yaml` fixed it, and every deploy now ends with a smoke test that checks the response content, not just the status code.
@@ -234,7 +261,8 @@ All numbers below come from real runs of this system, not estimates.
 | Query latency, Phase 1 (warm Lambda) | ~1.3 s (retrieve ~290 ms, generate ~1.0 s) |
 | Query latency, Phase 2 (laptop, end to end) | ~3.6 to 4.9 s (search, paper rerank, chunk search, passage rerank, generate) |
 | Query latency, Phase 3 (warm Lambda, end to end) | ~2.2 to 3.8 s; retrieval ~0.7 s with both levels in parallel, the rest is mostly generation |
-| Answer accuracy, 38 detail questions | ~73% (Phase 2 pipeline) → 90% (nomination) → 91% (per-paper evidence) |
+| Answer accuracy, 38 detail questions | ~73% (Phase 2 pipeline) → 90% (nomination) → 91% (per-paper evidence); 89% against the live index |
+| Answer accuracy, 8 two-paper comparisons | 75% → 83% (question decomposition) |
 | Tokens per query, Phase 2 | ~1,400 to 3,600 in / ~100 out |
 | Query latency, cold start | ~6.2 s (1.1 s container init + ~3.5 s importing LangGraph) |
 | Failure to alert email | ~2 min after the final retry |
@@ -290,6 +318,9 @@ All numbers below come from real runs of this system, not estimates.
 - **Your laptop is not production.** Evals ran under my permissions, so a missing IAM action only showed up as a silent fallback in production logs.
 - **Latency moves more than accuracy.** The same reranker call took 0.3 s one day and 2.9 s another. Only compare latency within one run that alternates the settings.
 - **Better recall can expose ranking errors.** Giving every paper fair candidates fixed one question and broke another, because a plausible wrong table finally reached the reranker.
+- **A frozen eval hides drift in both directions.** Freezing the eval fixed noisy scores in Phase 2, and it also hid a production bug that only appeared once newer papers competed for the same seats. The eval now runs against both the snapshot and the live index.
+- **A guard rail should protect something.** The passage-only cap was written to protect abstract papers. When there were none, it only wasted seats.
+- **Narrow triggers beat clever ones.** The decomposition prompt that split more often looked better on paper and broke single-paper questions. The plain one shipped.
 
 ### Phase 2
 
@@ -319,7 +350,10 @@ All numbers below come from real runs of this system, not estimates.
 - **Plausible wrong passages.** With 3 passages per paper, a related table can outrank the passage that holds the answer.
 - **Vocabulary mismatch is only partly solved.** Nomination helps when the paper's body uses the user's words; query rewriting didn't help when it doesn't.
 - **Broad questions:** recall@5 is 0.43 to 0.46 depending on the day. Nomination traded a little broad recall for much better detail answers.
-- **The answer eval is 38 questions over 6 papers.** It shows clear differences, not small ones, and it has no comparison questions yet.
+- **The answer eval is 38 questions over 6 papers, plus 8 comparisons.** It shows clear differences, not small ones.
+- **Some comparisons stay single.** "Which X did paper A use, and which Y did paper B use?" can read as one question to the decomposition call, and then one paper gets cut.
+- **Facts can be credited to the wrong paper.** Asked about a paper the sources don't contain, the model may attach another source's fact to the paper named in the question. The citation check only verifies that cited IDs were retrieved, not that the cited paper says what the sentence claims.
+- **Split questions can carry extra sources.** Sources are filled up to 6 in turns, so a two-paper comparison usually brings in a few related papers the answer doesn't cite.
 - **About 7% of papers have no HTML version** and stay abstract-only.
 - **Long appendices are capped** at 15 chunks per paper, so some proofs and extra tables aren't searchable.
 - **Latency is ~2 to 4 s** in production, mostly generation. Streaming is planned for Phase 5.
@@ -346,6 +380,7 @@ arxiv-research-assistant/
 │       ├── fulltext_worker.py   # Queue worker: polite fetching, chunk indexing, backfill
 │       ├── nominate.py          # Passage nomination: full-text chunks can nominate papers
 │       ├── rewrite.py           # Query rewriting (built, off by default)
+│       ├── decompose.py         # Splits comparisons into per-paper sub-questions
 │       ├── evidence.py          # Best passages from the source papers, one search per paper
 │       ├── llm.py               # Grounded prompt, Bedrock Converse call, answer cleanup
 │       └── graph.py             # LangGraph pipeline (incl. the retry loop, off by default)
@@ -415,7 +450,9 @@ Feature flags on the query function (all `"true"`/`"false"`): `USE_RERANK`, `USE
 
 ```bash
 python scripts/eval_retrieval.py evals/retrieval_v1.jsonl --mode rerank_nominate
-python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate --per-paper --show
+python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate --per-paper --decompose --show
+python scripts/eval_answers.py evals/answers_v2.jsonl --repeat 3 --nominate --per-paper --decompose --snapshot off   # live index
+python scripts/eval_answers.py evals/compare_v1.jsonl --repeat 3 --nominate --per-paper --decompose
 python scripts/time_stages.py evals/answers_v2.jsonl --toggle perpaper --nominate
 python scripts/rank_chunks.py <arxiv_id> <answer_chunk> "<question>"
 ```
@@ -442,7 +479,7 @@ aws lambda put-function-concurrency --function-name <QueryFunctionName> --reserv
 
 - [x] **Phase 1:** Abstracts-only RAG with citations, nightly ingestion, public API and web UI
 - [x] **Phase 2:** Full paper text with structure-aware chunking, reranking, hybrid search (built and evaluated, off by default), retrieval and answer evals
-- [ ] **Phase 3:** Agentic retrieval. Done: bigger answer eval, passage nomination (shipped), query rewriting and evidence retry (measured, off), per-paper evidence search (shipped). Next: comparison and multi-step questions
+- [x] **Phase 3:** Agentic retrieval: bigger answer eval, passage nomination (shipped), query rewriting and evidence retry (measured, off), per-paper evidence search (shipped), question decomposition for comparisons (shipped), nomination fill (production fix, shipped)
 - [ ] **Phase 4:** Weekly email digest on followed topics
 - [ ] **Phase 5:** Broader automated evals (larger answer set, faithfulness, citation accuracy), model comparison and response streaming
 
