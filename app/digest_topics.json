@@ -1,0 +1,31 @@
+{
+  "_comment": "Phase 4 digest topics. 'name' is what the email shows. 'query' is what vector search and the reranker read: a one-sentence description of the papers you want, written the way an abstract would put it. Subscribers list topic ids; the owner's address comes from the DigestEmail template parameter, never from this file (the repo is public). Step 5 moves subscribers to a table.",
+  "topics": [
+    {
+      "id": "rag-eval",
+      "name": "RAG and retrieval evaluation",
+      "query": "Evaluating retrieval-augmented generation and retrieval systems: benchmarks, metrics, and the faithfulness or groundedness of RAG answers."
+    },
+    {
+      "id": "agents-tools",
+      "name": "LLM agents and tool use",
+      "query": "LLM-based agents that plan and call tools or APIs: agent frameworks, tool-use benchmarks, and multi-step task execution."
+    },
+    {
+      "id": "clinical-nlp",
+      "name": "Clinical and biomedical NLP",
+      "query": "Language models for clinical and biomedical text: electronic health records, medical question answering, and biomedical information extraction."
+    },
+    {
+      "id": "long-context",
+      "name": "Long-context and memory",
+      "query": "Long-context language models and memory for LLMs and agents: extending context length, understanding long documents, and memory mechanisms."
+    }
+  ],
+  "subscribers": [
+    {
+      "id": "owner",
+      "topics": ["rag-eval", "agents-tools", "clinical-nlp", "long-context"]
+    }
+  ]
+}

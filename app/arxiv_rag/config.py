@@ -105,6 +105,20 @@ DECOMPOSE_MAX_SOURCES = 6
 DECOMPOSE_PASSAGES_PER_SUB = 6       # passages ranked against each sub-question
 DECOMPOSE_MODEL_ID = os.getenv("DECOMPOSE_MODEL_ID", LLM_MODEL_ID)
 
+# Weekly digest (Phase 4): this week's papers on each followed topic. See digest.py.
+# abstracts pulled per topic (vector search inside the date window), then reranked
+DIGEST_CANDIDATES = int(os.getenv("DIGEST_CANDIDATES", "50"))
+# papers per topic in one email; the rest above the bar are counted, not listed
+DIGEST_MAX_PER_TOPIC = int(os.getenv("DIGEST_MAX_PER_TOPIC", "6"))
+# Score a paper needs to make the digest. NOT the 0.15 question threshold: "is this paper
+# about my topic?" is a different judgement from "does it help answer my question?".
+# Calibrated in Step 2 (scripts/eval_digest.py). One bar per scorer, because the digest
+# falls back to cosine similarity if the reranker is down, and the two scales differ.
+DIGEST_MIN_RERANK = float(
+    os.getenv("DIGEST_MIN_RERANK", "0.50"))      # placeholder
+DIGEST_MIN_SIMILARITY = float(
+    os.getenv("DIGEST_MIN_SIMILARITY", "0.45"))  # placeholder
+
 # Hybrid search (Phase 2, Step 3)
 USE_HYBRID = os.getenv("USE_HYBRID", "false").lower(
 ) == "true"   # off by default: see Step 3 eval
