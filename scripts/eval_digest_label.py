@@ -16,7 +16,8 @@ shown in arXiv-ID order, not ranked order, so the list order can't nudge your ju
     python scripts/eval_digest_label.py --dump evals/digest_pools_v1.jsonl   # pools + abstracts, to label elsewhere
 
 While labelling: type numbers to toggle them (1 4 7), "a 12" shows paper 12's abstract,
-Enter saves the topic and moves on, q saves and quits. * = currently marked relevant.
+Enter saves the topic and moves on, q quits WITHOUT saving the current topic.
+* = currently marked relevant.
 Needs a fresh local BM25 index first: python scripts/build_bm25.py
 """
 import argparse
@@ -111,7 +112,11 @@ def label(row, hits) -> bool:
         answer = input(
             "Toggle numbers | a N = abstract | l = list | Enter = save | q = quit: ")
         answer = answer.strip().lower()
-        if answer in ("", "q"):
+        if answer == "q":
+            print(
+                f"  quit: {row['id']} NOT saved (it will come up again next run)")
+            return False
+        if answer == "":
             break
         if answer == "l":
             show_list()
@@ -132,7 +137,7 @@ def label(row, hits) -> bool:
     save()
     print(
         f"  saved: {len(row['relevant'])} relevant of {len(row['judged'])} judged")
-    return answer != "q"
+    return True
 
 
 if args.dump:
