@@ -106,18 +106,27 @@ DECOMPOSE_PASSAGES_PER_SUB = 6       # passages ranked against each sub-question
 DECOMPOSE_MODEL_ID = os.getenv("DECOMPOSE_MODEL_ID", LLM_MODEL_ID)
 
 # Weekly digest (Phase 4): this week's papers on each followed topic. See digest.py.
-# abstracts pulled per topic (vector search inside the date window), then reranked
+# abstracts pulled per topic (vector search inside the date window)
 DIGEST_CANDIDATES = int(os.getenv("DIGEST_CANDIDATES", "50"))
 # papers per topic in one email; the rest above the bar are counted, not listed
 DIGEST_MAX_PER_TOPIC = int(os.getenv("DIGEST_MAX_PER_TOPIC", "6"))
-# Score a paper needs to make the digest. NOT the 0.15 question threshold: "is this paper
-# about my topic?" is a different judgement from "does it help answer my question?".
-# Calibrated in Step 2 (scripts/eval_digest.py). One bar per scorer, because the digest
-# falls back to cosine similarity if the reranker is down, and the two scales differ.
+# Step 2 (2026-12-05, scripts/eval_digest.py): NO bar passed the ship rule. Cosine peaked at
+# precision 0.75 (bars 0.20-0.34); rerank at 0.71, its scores bunched against a topic
+# description (agents-tools topped at 0.50 with 52/66 papers relevant). Every miss but one
+# was rag-eval: it sent RAG *method* papers for "RAG *evaluation*" (1 of 6 right; the other
+# three topics 17 of 18). Search can't tell "about X" from "about evaluating X".
+# So the digest ranks by cosine and an LLM judge (below) decides. The reranker is not used.
 DIGEST_MIN_RERANK = float(
-    os.getenv("DIGEST_MIN_RERANK", "0.50"))      # placeholder
-DIGEST_MIN_SIMILARITY = float(
-    os.getenv("DIGEST_MIN_SIMILARITY", "0.45"))  # placeholder
+    os.getenv("DIGEST_MIN_RERANK", "0.50"))   # eval_digest.py only
+# Fallback only, when the judge call fails: mid-way in cosine's flat 0.75-precision region.
+DIGEST_MIN_SIMILARITY = float(os.getenv("DIGEST_MIN_SIMILARITY", "0.30"))
+# Step 2b: an LLM reads the top DIGEST_JUDGE_K abstracts per topic (cosine order) and keeps
+# only papers whose MAIN subject is the topic. Off until the evals say so.
+DIGEST_JUDGE = os.getenv("DIGEST_JUDGE", "false").lower() == "true"
+DIGEST_JUDGE_K = int(os.getenv("DIGEST_JUDGE_K", "30"))
+# enough of each abstract to state its contribution; 30 papers is ~8k input tokens
+DIGEST_JUDGE_ABSTRACT_CHARS = 900
+DIGEST_JUDGE_MODEL_ID = os.getenv("DIGEST_JUDGE_MODEL_ID", LLM_MODEL_ID)
 
 # Hybrid search (Phase 2, Step 3)
 USE_HYBRID = os.getenv("USE_HYBRID", "false").lower(
