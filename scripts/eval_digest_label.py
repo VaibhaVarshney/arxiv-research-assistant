@@ -15,6 +15,8 @@ shown in arXiv-ID order, not ranked order, so the list order can't nudge your ju
     python scripts/eval_digest_label.py --review rag-eval  # re-check one topic (all judged papers)
     python scripts/eval_digest_label.py --dump evals/digest_pools_v1.jsonl   # pools + abstracts, to label elsewhere
 
+A topic added to app/digest_topics.json later gets a new row automatically (same week).
+
 While labelling: type numbers to toggle them (1 4 7), "a 12" shows paper 12's abstract,
 Enter saves the topic and moves on, q quits WITHOUT saving the current topic.
 * = currently marked relevant.
@@ -66,6 +68,20 @@ def save():
 if not path.exists():
     save()
     print(f"Created {path} for {WEEK[0]}-{WEEK[1]} with {len(rows)} topics")
+else:
+    # A topic added to app/digest_topics.json after this file was made gets its own row,
+    # same week as the rest. Rows of retired topics stay, so old results stay explained.
+    have = {r["id"] for r in rows}
+    since, until = rows[0]["since"], rows[0]["until"]
+    added = [t for t in load_topics()["topics"].values()
+             if t["id"] not in have]
+    for t in added:
+        rows.insert(len(rows) - 1 if rows[-1].get("control") else len(rows),
+                    {"id": t["id"], "name": t["name"], "query": t["query"], "control": False,
+                     "since": since, "until": until, "judged": [], "relevant": []})
+        print(f"Added new topic '{t['id']}' to {path} ({since}-{until})")
+    if added:
+        save()
 
 
 def bm25_in_window(query: str, since: int, until: int) -> list[str]:

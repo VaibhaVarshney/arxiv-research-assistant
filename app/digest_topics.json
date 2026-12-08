@@ -2,9 +2,9 @@
   "_comment": "Phase 4 digest topics. 'name' is what the email shows. 'query' is what vector search and the reranker read: a one-sentence description of the papers you want, written the way an abstract would put it. Subscribers list topic ids; the owner's address comes from the DigestEmail template parameter, never from this file (the repo is public). Step 5 moves subscribers to a table.",
   "topics": [
     {
-      "id": "rag-eval",
-      "name": "RAG and retrieval evaluation",
-      "query": "Evaluating retrieval-augmented generation and retrieval systems: benchmarks, metrics, and the faithfulness or groundedness of RAG answers."
+      "id": "rag",
+      "name": "RAG and retrieval",
+      "query": "Retrieval-augmented generation and retrieval systems: new RAG methods, retrievers and rerankers, and how RAG systems are evaluated."
     },
     {
       "id": "agents-tools",
@@ -25,7 +25,20 @@
   "subscribers": [
     {
       "id": "owner",
-      "topics": ["rag-eval", "agents-tools", "clinical-nlp", "long-context"]
+      "topics": [
+        "rag",
+        "agents-tools",
+        "clinical-nlp",
+        "long-context"
+      ]
+    }
+  ],
+  "_retired": [
+    {
+      "id": "rag-eval",
+      "name": "RAG and retrieval evaluation",
+      "retired": "2026-12-07",
+      "why": "Held-out week: the judge kept sending new RAG methods as 'evaluation' (2/6). VV wants RAG method papers too, so the topic is now 'rag'. Kept so old eval rows stay explained."
     }
   ]
 }

@@ -4,8 +4,8 @@ Phase 4, Step 2b: does the LLM judge make the digest pick the right papers?
 Dev week (the labelled Nov 23-29 set, every candidate judged by hand):
     python scripts/eval_digest_judge.py evals/digest_v1.jsonl --runs 3 --show
 
-Held-out week (Step 2c, once Nov 30 - Dec 6 is fully ingested, ~Tue Dec 8):
-    python scripts/eval_digest_judge.py --heldout evals/digest_v2_heldout.jsonl
+Held-out week (run ONCE, after the week is fully ingested):
+    python scripts/eval_digest_judge.py --heldout evals/digest_v3_heldout.jsonl --since 20261207 --until 20261213
         1st run: runs the judge once, saves what it would SEND, and stops.
         Then label just those papers:
             python scripts/eval_digest_label.py --eval evals/digest_v2_heldout.jsonl --review <topic>
@@ -25,6 +25,21 @@ SHIP RULE (written 2026-12-05, before the judge has ever run):
   dev-week failure (RAG methods sent for "RAG evaluation"), which is why a week it has never
   seen has the final say. The prompt is frozen: a change after seeing numbers means a new
   held-out week.
+
+ROUND 1 RESULT (2026-12-07): dev PASS (0.95), held-out Nov 30-Dec 6 FAIL (0.75, 18/24).
+  rag-eval 2/6 (new RAG methods sent as "evaluation"), clinical-nlp 4/6 (a video benchmark
+  and a Bayesian network: medical, not text), agents-tools 6/6, long-context 6/6.
+
+ROUND 2 (rule written 2026-12-07, before any round-2 run). ONE change: VV decided he wants
+  RAG method papers too (a product decision, made as what he wants in his inbox), so topic
+  rag-eval is retired and replaced by "rag" (RAG and retrieval). Judge prompt, model, K and
+  cap are unchanged. Rules 1-4 as above, with:
+    - dev week = evals/digest_v1.jsonl, scored on the CURRENT topics only (retired rows are
+      skipped); the new "rag" row is labelled on its full pool by an independent labeller,
+    - held-out week = Dec 7-13 (fresh, run once after it is fully ingested, ~Dec 15),
+      sent papers labelled by an independent labeller from the abstracts.
+  clinical-nlp is NOT changed in this round, so its round-1 errors may repeat; that is the
+  honest test of the one change.
 """
 import argparse
 import json
@@ -45,8 +60,8 @@ parser.add_argument("--runs", type=int, default=3)
 parser.add_argument("--show", action="store_true",
                     help="list what each topic sends (Y/-)")
 parser.add_argument("--heldout", help="held-out file (created on the 1st run)")
-parser.add_argument("--since", type=int, default=20261130)
-parser.add_argument("--until", type=int, default=20261206)
+parser.add_argument("--since", type=int, default=20261207)
+parser.add_argument("--until", type=int, default=20261213)
 args = parser.parse_args()
 cap = DIGEST_MAX_PER_TOPIC
 
@@ -159,6 +174,18 @@ if not args.evalset:
         "Give the labelled dev set (evals/digest_v1.jsonl) or --heldout FILE")
 rows = [json.loads(l) for l in Path(args.evalset).read_text(encoding="utf-8").splitlines()
         if l.strip()]
+current = set(load_topics()["topics"])
+retired = [r["id"]
+           for r in rows if not r.get("control") and r["id"] not in current]
+rows = [r for r in rows if r.get("control") or r["id"] in current]
+if retired:
+    print(
+        f"Skipping retired topics (not in app/digest_topics.json): {', '.join(retired)}")
+missing = [r["id"] for r in rows if not r.get("control") and not r["judged"]]
+missing += sorted(current - {r["id"] for r in rows})
+if missing:
+    raise SystemExit(f"No labels yet for: {', '.join(missing)}. Label them first "
+                     f"(scripts/eval_digest_label.py --dump ...).")
 results = []
 for i in range(1, args.runs + 1):
     t0 = time.perf_counter()
