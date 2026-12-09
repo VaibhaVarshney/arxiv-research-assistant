@@ -127,6 +127,14 @@ DIGEST_JUDGE_K = int(os.getenv("DIGEST_JUDGE_K", "30"))
 # enough of each abstract to state its contribution; 30 papers is ~8k input tokens
 DIGEST_JUDGE_ABSTRACT_CHARS = 900
 DIGEST_JUDGE_MODEL_ID = os.getenv("DIGEST_JUDGE_MODEL_ID", LLM_MODEL_ID)
+# Step 3: the email text. One LLM call per topic writes a 2-sentence overview and one line
+# per paper; code checks citations, numbers and length, and swaps any failing line for the
+# abstract's first sentence. Off until scripts/eval_digest_write.py says so: with it off,
+# every paper gets that excerpt and there is no overview.
+DIGEST_WRITE = os.getenv("DIGEST_WRITE", "false").lower() == "true"
+# whole abstract for almost every paper; 6 papers ~2.5k tokens
+DIGEST_WRITE_ABSTRACT_CHARS = 1500
+DIGEST_WRITE_MODEL_ID = os.getenv("DIGEST_WRITE_MODEL_ID", LLM_MODEL_ID)
 
 # Hybrid search (Phase 2, Step 3)
 USE_HYBRID = os.getenv("USE_HYBRID", "false").lower(
